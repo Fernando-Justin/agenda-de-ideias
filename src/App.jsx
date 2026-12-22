@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { supabase, supabaseConfigured } from './supabaseClient.js';
-import { interpretText, suggestedDate } from './lib/interpret.js';
+import { interpretText, normalizeText, suggestedDate } from './lib/interpret.js';
 
 const PALETTE = ['#2563eb', '#059669', '#d97706', '#db2777', '#7c3aed',
   '#0891b2', '#dc2626', '#65a30d', '#9333ea', '#0d9488'];
@@ -50,6 +50,36 @@ function addDaysISO(iso, days) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+// Prazo relativo discreto no cartão (só itens em aberto), ao lado da
+// data, sem repeti-la: "hoje", "amanhã", "em 5 dias", "atrasada há 2 dias".
+function relativeDueLabel(iso) {
+  if (!iso) return null;
+  const dayMs = 24 * 60 * 60 * 1000;
+  const due = new Date(`${iso.slice(0, 10)}T12:00:00`);
+  const today = new Date(`${todayISO()}T12:00:00`);
+  const diff = Math.round((due - today) / dayMs);
+  if (diff === 0) return { text: 'hoje', overdue: false };
+  if (diff === 1) return { text: 'amanhã', overdue: false };
+  if (diff > 1) return { text: `em ${diff} dias`, overdue: false };
+  if (diff === -1) return { text: 'atrasada há 1 dia', overdue: true };
+  return { text: `atrasada há ${-diff} dias`, overdue: true };
+}
+
+// Trava leve do Salvar direto: texto livre terminando em palavra de
+// ligação ("de", "para", "e", "antes de"...) parece ditado cortado.
+const TRUNCATED_ENDINGS = new Set([
+  'de', 'para', 'pra', 'e', 'com', 'em', 'no', 'na', 'nos', 'nas',
+  'do', 'da', 'dos', 'das', 'ao', 'a', 'que', 'ou', 'mas', 'por',
+  'pelo', 'pela', 'sem', 'antes', 'depois', 'sobre', 'entre', 'ate',
+]);
+function looksTruncated(text) {
+  const clean = normalizeText(text).replace(/[.!?;:\u2026]+$/, '').trim();
+  if (!clean) return false;
+  if (clean.endsWith(',')) return true;
+  const words = clean.split(/\s+/);
+  return TRUNCATED_ENDINGS.has(words[words.length - 1]);
+}
+
 function categoryColor(cat, categories) {
   if (cat?.color) return cat.color;
   const idx = categories.findIndex((c) => c.id === cat?.id);
@@ -78,6 +108,7 @@ const ICONS = {
   play: 'M6 4l14 8-14 8Z',
   plus: 'M12 5v14M5 12h14',
   x: 'M18 6 6 18M6 6l12 12',
+  mic: 'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3ZM19 10v2a7 7 0 0 1-14 0v-2M12 19v3',
 };
 
 const STATUS_ICONS = {
@@ -117,7 +148,9 @@ export default function App() {
   const [showNewSubject, setShowNewSubject] = useState(false);
   const subjectInputRef = useRef(null);
   const [editingId, setEditingId] = useState(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  // Aviso curto com Desfazer após concluir ou apagar pelo ícone.
+  const [undo, setUndo] = useState(null);
+  const undoTimer = useRef(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -176,13 +209,15 @@ export default function App() {
   }, [ideas]);
 
   const visibleIdeas = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = normalizeText(search);
     return ideas.filter((i) => {
       if (statusFilter === 'aberto' && i.status === 'concluida') return false;
       if (statusFilter === 'concluidas' && i.status !== 'concluida') return false;
       if (categoryFilter && i.category_id !== categoryFilter) return false;
       if (q) {
-        const hay = `${i.description} ${i.objective || ''} ${catById[i.category_id]?.name || ''} ${(i.people || []).join(' ')}`.toLowerCase();
+        const hay = normalizeText(
+          `${i.description} ${i.objective || ''} ${catById[i.category_id]?.name || ''} ${(i.people || []).join(' ')}`,
+        );
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -244,7 +279,7 @@ export default function App() {
 
   function subjectIsKnown(name) {
     return categories.some(
-      (c) => c.name.toLowerCase() === (name || '').trim().toLowerCase(),
+      (c) => normalizeText(c.name) === normalizeText(name),
     );
   }
 
@@ -256,7 +291,7 @@ export default function App() {
     const statusLocked = !editingId && tab === 'formulario';
     const people = current.people.split(',').map((x) => x.trim()).filter(Boolean);
     for (const person of result.people) {
-      if (!people.some((x) => x.toLowerCase() === person.toLowerCase())) {
+      if (!people.some((x) => normalizeText(x) === normalizeText(person))) {
         people.push(person);
       }
     }
@@ -334,7 +369,7 @@ export default function App() {
 
   async function ensureCategory(name) {
     const existing = categories.find(
-      (c) => c.name.toLowerCase() === name.trim().toLowerCase(),
+      (c) => normalizeText(c.name) === normalizeText(name),
     );
     if (existing) return existing;
     const color = PALETTE[categories.length % PALETTE.length];
@@ -348,27 +383,58 @@ export default function App() {
     return data;
   }
 
-  async function handleSave() {
-    if (!draft.categoryName.trim() || !draft.description.trim()) {
+  // Salvar no topo da tela de falar/escrever (nova ideia, texto livre sem
+  // edição manual nos campos): interpreta e grava direto; se não der para
+  // interpretar, cai na revisão para conferir/ajustar antes de salvar.
+  async function handleSaveTop() {
+    if (tab === 'texto' && !editingId && freeText.trim() && !fieldsEdited) {
+      const result = interpretText(freeText, categories);
+      // Texto aparentemente truncado: cai na revisão com aviso, em vez
+      // de gravar direto. Marcar como revisado para o próximo Salvar
+      // gravar os campos conferidos (sem travar de novo).
+      if (looksTruncated(freeText) && result
+        && result.categoryName.trim() && result.description.trim()) {
+        setDraft({ ...result, people: result.people.join(', ') });
+        setShowNewSubject(!subjectIsKnown(result.categoryName));
+        setFieldsEdited(true);
+        setError('');
+        setNotice('O texto parece terminar incompleto — confira e salve.');
+        return;
+      }
+      if (result && result.categoryName.trim() && result.description.trim()) {
+        const interpreted = { ...result, people: result.people.join(', ') };
+        setDraft(interpreted);
+        await handleSave(interpreted);
+        return;
+      }
+      handleReview();
+      return;
+    }
+    await handleSave();
+  }
+
+  async function handleSave(draftOverride) {
+    const current = draftOverride || draft;
+    if (!current.categoryName.trim() || !current.description.trim()) {
       setError('Informe o assunto e o descritivo da ideia.');
       return;
     }
     setSaving(true);
     setError('');
     try {
-      const category = await ensureCategory(draft.categoryName);
+      const category = await ensureCategory(current.categoryName);
       const payload = {
         user_id: session.user.id,
         category_id: category.id,
-        description: draft.description.trim(),
-        objective: draft.objective.trim().slice(0, 80) || null,
-        due_date: draft.dueDate || null,
-        due_date_suggested: Boolean(draft.dueDateSuggested && draft.dueDate),
-        people: draft.people.split(',').map((p) => p.trim()).filter(Boolean),
-        priority: draft.priority,
-        status: editingId ? draft.status : (tab === 'formulario' ? 'pendente' : draft.status),
-        alert: draft.alert,
-        alert_days_before: Number(draft.alertDaysBefore) || 0,
+        description: current.description.trim(),
+        objective: current.objective.trim().slice(0, 80) || null,
+        due_date: current.dueDate || null,
+        due_date_suggested: Boolean(current.dueDateSuggested && current.dueDate),
+        people: current.people.split(',').map((p) => p.trim()).filter(Boolean),
+        priority: current.priority,
+        status: editingId ? current.status : (tab === 'formulario' ? 'pendente' : current.status),
+        alert: current.alert,
+        alert_days_before: Number(current.alertDaysBefore) || 0,
       };
       const previous = editingId ? ideas.find((i) => i.id === editingId) : null;
       if (payload.status === 'concluida'
@@ -397,6 +463,21 @@ export default function App() {
     }
   }
 
+  // Desfazer fica poucos segundos; uma ação nova substitui o aviso.
+  function showUndo(state) {
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    setUndo(state);
+    setNotice('');
+    undoTimer.current = setTimeout(() => setUndo(null), 7000);
+  }
+  function dismissUndo() {
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    setUndo(null);
+  }
+  useEffect(() => () => {
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+  }, []);
+
   async function toggleComplete(idea) {
     const done = idea.status === 'concluida';
     const { error: err } = await supabase.from('ideas').update({
@@ -404,7 +485,63 @@ export default function App() {
       completed_at: done ? null : new Date().toISOString(),
     }).eq('id', idea.id);
     if (err) { setError(err.message); return; }
-    setNotice(done ? 'Ideia reaberta.' : `Concluída · fim ${fmtDate(todayISO())}`);
+    if (done) {
+      setNotice('Ideia reaberta.');
+    } else {
+      // Concluir pelo ícone: aviso curto com Desfazer (volta ao
+      // status anterior, não só a pendente).
+      showUndo({ kind: 'concluida', idea, prevStatus: idea.status });
+    }
+    await loadData();
+  }
+
+  // Selo "data sugerida" no cartão: um toque confirma a data,
+  // sem abrir a edição.
+  async function confirmSuggestedDate(idea) {
+    const { error: err } = await supabase.from('ideas')
+      .update({ due_date_suggested: false }).eq('id', idea.id);
+    if (err) { setError(err.message); return; }
+    setNotice(`Data confirmada · ${fmtDate(idea.due_date)}.`);
+    await loadData();
+  }
+
+  async function handleUndo() {
+    if (!undo) return;
+    const state = undo;
+    let err = null;
+    if (state.kind === 'concluida') {
+      ({ error: err } = await supabase.from('ideas').update({
+        status: state.prevStatus,
+        completed_at: null,
+      }).eq('id', state.idea.id));
+    } else {
+      // Restaura o registro apagado com o mesmo id e as mesmas datas.
+      const idea = state.idea;
+      ({ error: err } = await supabase.from('ideas').insert({
+        id: idea.id,
+        user_id: session.user.id,
+        category_id: idea.category_id,
+        description: idea.description,
+        objective: idea.objective,
+        due_date: idea.due_date,
+        due_date_suggested: idea.due_date_suggested,
+        people: idea.people || [],
+        priority: idea.priority,
+        status: idea.status,
+        alert: idea.alert,
+        alert_days_before: idea.alert_days_before,
+        completed_at: idea.completed_at,
+        created_at: idea.created_at,
+      }));
+    }
+    if (err) {
+      // Mantém o aviso para tentar de novo.
+      showUndo(state);
+      setError('Não consegui desfazer. Toque em Desfazer de novo.');
+      return;
+    }
+    dismissUndo();
+    setNotice(state.kind === 'concluida' ? 'Conclusão desfeita.' : 'Ideia restaurada.');
     await loadData();
   }
 
@@ -435,8 +572,8 @@ export default function App() {
   async function handleDelete(idea) {
     const { error: err } = await supabase.from('ideas').delete().eq('id', idea.id);
     if (err) { setError(err.message); return; }
-    setConfirmDeleteId(null);
-    setNotice('Ideia apagada.');
+    // Apagar pelo ícone apaga direto, com Desfazer por alguns segundos.
+    showUndo({ kind: 'apagada', idea });
     await loadData();
   }
 
@@ -499,8 +636,8 @@ export default function App() {
           {categories.map((c) => (
             <button key={c.id} type="button"
               title={`Assunto: ${c.name}`} aria-label={`Assunto: ${c.name}`}
-              aria-pressed={draft.categoryName === c.name}
-              className={draft.categoryName === c.name ? 'chip-btn active' : 'chip-btn'}
+              aria-pressed={normalizeText(draft.categoryName) === normalizeText(c.name)}
+              className={normalizeText(draft.categoryName) === normalizeText(c.name) ? 'chip-btn active' : 'chip-btn'}
               style={{ borderColor: categoryColor(c, categories) }}
               onClick={() => { updateDraft({ categoryName: c.name }); setShowNewSubject(false); }}>
               <span className="dot" style={{ background: categoryColor(c, categories) }} />
@@ -530,7 +667,7 @@ export default function App() {
         )}
       </div>
       <label className="wide">Ideia
-        <textarea rows={2} value={draft.description} placeholder="Descritivo da ideia"
+        <textarea rows={5} value={draft.description} placeholder="Descritivo da ideia"
           onChange={(e) => updateDraft({ description: e.target.value })} />
       </label>
       <label>Objetivo
@@ -648,20 +785,34 @@ export default function App() {
               <Icon d={ICONS.x} />
             </button>
           </div>
-          {tab === 'texto' && (
-            <textarea className="free-text" rows={2} value={freeText}
-              placeholder="Dite ou escreva a ideia"
-              onChange={(e) => setFreeText(e.target.value)} />
-          )}
-          {draftFields}
-          <div className="action-row">
+          <div className="action-row top">
             <button className="secondary review-btn" onClick={handleReview}>
               Revisar
             </button>
-            <button className="primary save" onClick={handleSave} disabled={saving}>
+            <button className="primary save" onClick={handleSaveTop} disabled={saving}>
               {saving ? 'Salvando...' : editingId ? 'Salvar alterações' : 'Salvar ideia'}
             </button>
           </div>
+          {tab === 'texto' && (
+            <>
+              <p className="free-hint">
+                Comece pelo assunto, depois dite ou escreva a ideia.
+              </p>
+              <p className="mic-hint">
+                <Icon d={ICONS.mic} size={13} />
+                Pode ditar pelo microfone do teclado — comece dizendo o assunto.
+              </p>
+              <div className={freeText.trim() ? 'free-text-wrap has-text' : 'free-text-wrap'}>
+                <span className="mic-bg" aria-hidden="true">
+                  <Icon d={ICONS.mic} size={110} />
+                </span>
+                <textarea className="free-text" rows={6} value={freeText}
+                  placeholder="Dite ou escreva a ideia"
+                  onChange={(e) => setFreeText(e.target.value)} />
+              </div>
+            </>
+          )}
+          {draftFields}
         </section>
       )}
 
@@ -742,21 +893,10 @@ export default function App() {
                     onClick={() => startEdit(idea)}>
                     <Icon d={ICONS.pencil} />
                   </button>
-                  {confirmDeleteId === idea.id ? (
-                    <>
-                      <button title="Confirmar apagar" aria-label="Confirmar apagar"
-                        className="mini-btn danger" onClick={() => handleDelete(idea)}>
-                        <Icon d={ICONS.check} />
-                      </button>
-                      <button title="Cancelar" aria-label="Cancelar" className="mini-btn"
-                        onClick={() => setConfirmDeleteId(null)}>×</button>
-                    </>
-                  ) : (
-                    <button title="Apagar" aria-label="Apagar" className="mini-btn"
-                      onClick={() => setConfirmDeleteId(idea.id)}>
-                      <Icon d={ICONS.trash} />
-                    </button>
-                  )}
+                  <button title="Apagar" aria-label="Apagar" className="mini-btn"
+                    onClick={() => handleDelete(idea)}>
+                    <Icon d={ICONS.trash} />
+                  </button>
                 </div>
                 <div className="card-body">
                   <p className="description">{idea.description}</p>
@@ -777,6 +917,23 @@ export default function App() {
                         {fmtDate(idea.due_date)}
                       </span>
                     )}
+                    {idea.due_date && !done && (() => {
+                      const rel = relativeDueLabel(idea.due_date);
+                      return rel ? (
+                        <span className={`relative-due${rel.overdue ? ' overdue' : ''}`}>
+                          {rel.text}
+                        </span>
+                      ) : null;
+                    })()}
+                    {idea.due_date && idea.due_date_suggested && !done && (
+                      <button type="button" className="suggested-badge"
+                        title="Confirmar esta data"
+                        aria-label={`Confirmar data sugerida ${fmtDate(idea.due_date)}: ${idea.description}`}
+                        onClick={() => confirmSuggestedDate(idea)}>
+                        <Icon d={ICONS.check} size={11} />
+                        data sugerida · confirmar
+                      </button>
+                    )}
                     {(idea.people || []).length > 0 && (
                       <span className="meta-text">{idea.people.join(', ')}</span>
                     )}
@@ -796,6 +953,22 @@ export default function App() {
         </section>
       ))}
       </>
+      )}
+
+      {undo && (
+        <div className="undo-toast" role="status">
+          <p className="undo-text">
+            <strong>{undo.kind === 'concluida' ? 'Concluída.' : 'Ideia apagada.'}</strong>{' '}
+            <span>{undo.idea.description}</span>
+          </p>
+          <button type="button" className="undo-btn" onClick={handleUndo}>
+            Desfazer
+          </button>
+          <button type="button" className="undo-close" title="Fechar"
+            aria-label="Fechar aviso" onClick={dismissUndo}>
+            <Icon d={ICONS.x} size={14} />
+          </button>
+        </div>
       )}
     </div>
   );

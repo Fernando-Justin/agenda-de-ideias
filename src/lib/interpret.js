@@ -15,6 +15,17 @@ const WEEKDAYS = {
   'quinta-feira': 4, sexta: 5, 'sexta-feira': 5, sabado: 6, 'sábado': 6,
 };
 
+// Comparação sem acento e sem caixa: "reuniao" casa com "reunião",
+// "vinicius" com "Vinícius" — na busca e no casamento de assunto,
+// sem criar assunto duplicado por diferença de acento.
+export function normalizeText(value) {
+  return (value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
 function toISODate(d) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -118,7 +129,7 @@ export function interpretText(rawText, knownCategories = []) {
     } else {
       // Começa direto pelo nome de um assunto já conhecido
       const startsWith = knownCategories.find((c) =>
-        text.toLowerCase().startsWith(`${c.name.toLowerCase()} `));
+        normalizeText(text).startsWith(`${normalizeText(c.name)} `));
       if (startsWith) {
         categoryName = startsWith.name;
         rest = text.slice(startsWith.name.length).trim();
@@ -130,7 +141,7 @@ export function interpretText(rawText, knownCategories = []) {
   // o restante volta para o descritivo.
   if (categoryName.split(/\s+/).length > 3) {
     const knownPrefix = knownCategories.find((c) =>
-      categoryName.toLowerCase().startsWith(c.name.toLowerCase()));
+      normalizeText(categoryName).startsWith(normalizeText(c.name)));
     if (knownPrefix) {
       rest = `${categoryName.slice(knownPrefix.name.length).trim()} ${rest}`.trim();
       categoryName = knownPrefix.name;
@@ -143,7 +154,7 @@ export function interpretText(rawText, knownCategories = []) {
 
   // Se o assunto dito casa com um existente, usa o nome oficial dele.
   const known = knownCategories.find(
-    (c) => c.name.toLowerCase() === categoryName.toLowerCase(),
+    (c) => normalizeText(c.name) === normalizeText(categoryName),
   );
   if (known) categoryName = known.name;
   if (!categoryName) categoryName = 'Geral';
