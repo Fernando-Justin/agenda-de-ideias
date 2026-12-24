@@ -11,6 +11,10 @@ const PRIORITIES = {
   baixa: { label: 'Baixa', color: '#0369a1', bg: '#e0f2fe', rank: 2 },
 };
 
+// Prioridade em um toque no cartão em aberto:
+// baixa → média → crítica → baixa.
+const PRIORITY_CYCLE = { baixa: 'media', media: 'critica', critica: 'baixa' };
+
 const STATUSES = {
   pendente: { label: 'Pendente', color: '#7c3aed', bg: '#ede9fe' },
   futuro: { label: 'Futuro', color: '#0369a1', bg: '#e0f2fe' },
@@ -65,6 +69,16 @@ function relativeDueLabel(iso) {
   return { text: `atrasada há ${-diff} dias`, overdue: true };
 }
 
+// Selo discreto de alerta pedido no cartão: data do aviso
+// (vencimento menos os dias antes); depois que a data do aviso
+// passa, vira "alerta enviado" em tom apagado. Sem alerta, nada.
+function alertBadge(idea) {
+  if (!idea.alert || idea.status === 'concluida' || !idea.due_date) return null;
+  const alertDate = addDaysISO(idea.due_date, -(idea.alert_days_before || 0));
+  if (alertDate < todayISO()) return { text: 'alerta enviado', sent: true };
+  return { text: `alerta ${fmtDate(alertDate).slice(0, 5)}`, sent: false };
+}
+
 // Trava leve do Salvar direto: texto livre terminando em palavra de
 // ligação ("de", "para", "e", "antes de"...) parece ditado cortado.
 const TRUNCATED_ENDINGS = new Set([
@@ -78,6 +92,15 @@ function looksTruncated(text) {
   if (clean.endsWith(',')) return true;
   const words = clean.split(/\s+/);
   return TRUNCATED_ENDINGS.has(words[words.length - 1]);
+}
+
+// Pessoas citadas no cartão: chip discreto só com o primeiro nome da
+// primeira pessoa; as demais viram "+1", "+2"... Sem pessoas, nada.
+function peopleChipLabel(people) {
+  const names = (people || []).map((p) => String(p).trim()).filter(Boolean);
+  if (names.length === 0) return null;
+  const firstName = names[0].split(/\s+/)[0];
+  return names.length > 1 ? `com ${firstName} +${names.length - 1}` : `com ${firstName}`;
 }
 
 function categoryColor(cat, categories) {
@@ -109,7 +132,24 @@ const ICONS = {
   plus: 'M12 5v14M5 12h14',
   x: 'M18 6 6 18M6 6l12 12',
   mic: 'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3ZM19 10v2a7 7 0 0 1-14 0v-2M12 19v3',
+  copy: 'M9 9h11v11H9zM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1',
+  chevronDown: 'm6 9 6 6 6-6',
 };
+
+// Rótulo curto da última conclusão, para a seção recolhida:
+// "última hoje", "última ontem", "última há 3 dias" ou a data.
+function lastCompletionLabel(completedAt) {
+  if (!completedAt) return '';
+  const dayMs = 24 * 60 * 60 * 1000;
+  const done = new Date(completedAt);
+  const doneDay = new Date(done.getFullYear(), done.getMonth(), done.getDate());
+  const today = new Date(`${todayISO()}T00:00:00`);
+  const diff = Math.round((today - doneDay) / dayMs);
+  if (diff <= 0) return 'última hoje';
+  if (diff === 1) return 'última ontem';
+  if (diff < 30) return `última há ${diff} dias`;
+  return `última em ${fmtDate(completedAt)}`;
+}
 
 const STATUS_ICONS = {
   pendente: ICONS.clock,
@@ -139,6 +179,12 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState('aberto');
   const [groupBy, setGroupBy] = useState('prioridade');
   const [categoryFilter, setCategoryFilter] = useState(null);
+  // Selo "hoje/atrasadas" do cabeçalho: filtro tocável da listagem.
+  const [dueSoonOnly, setDueSoonOnly] = useState(false);
+  // Aviso de data já passada ao salvar (não bloqueia: manter ou hoje).
+  const [pastDateDraft, setPastDateDraft] = useState(null);
+  // Concluídas começam recolhidas; um toque expande/recolhe.
+  const [doneOpen, setDoneOpen] = useState(false);
 
   const [formOpen, setFormOpen] = useState(false);
   const [tab, setTab] = useState('texto');
@@ -152,6 +198,17 @@ export default function App() {
   const [undo, setUndo] = useState(null);
   const undoTimer = useRef(null);
   const [saving, setSaving] = useState(false);
+  // Trava contra salvar duplicado: a trava síncrona (ref) barra o
+  // segundo toque antes mesmo de o botão desabilitar na tela; se a
+  // gravação falhar, saveFailed troca o Salvar por "Tentar de novo"
+  // no mesmo lugar, repetindo exatamente a tentativa que falhou
+  // (texto, data e demais campos ficam intactos).
+  const [saveFailed, setSaveFailed] = useState(false);
+  const savingRef = useRef(false);
+  const lastSaveAttemptRef = useRef(null);
+  // Prioridade em um toque: trava por cartão enquanto persiste.
+  const [priorityUpdating, setPriorityUpdating] = useState(() => new Set());
+  const priorityUpdatingRef = useRef(new Set());
 
   useEffect(() => {
     if (!supabaseConfigured) { setAuthLoading(false); return; }
@@ -205,6 +262,7 @@ export default function App() {
       critical: open.filter((i) => i.priority === 'critica').length,
       next7: open.filter((i) => i.due_date && i.due_date <= in7).length,
       done: ideas.filter((i) => i.status === 'concluida').length,
+      dueSoon: open.filter((i) => i.due_date && i.due_date <= todayISO()).length,
     };
   }, [ideas]);
 
@@ -214,6 +272,8 @@ export default function App() {
       if (statusFilter === 'aberto' && i.status === 'concluida') return false;
       if (statusFilter === 'concluidas' && i.status !== 'concluida') return false;
       if (categoryFilter && i.category_id !== categoryFilter) return false;
+      if (dueSoonOnly && (i.status === 'concluida' || !i.due_date
+        || i.due_date > todayISO())) return false;
       if (q) {
         const hay = normalizeText(
           `${i.description} ${i.objective || ''} ${catById[i.category_id]?.name || ''} ${(i.people || []).join(' ')}`,
@@ -222,10 +282,23 @@ export default function App() {
       }
       return true;
     });
-  }, [ideas, search, statusFilter, categoryFilter, catById]);
+  }, [ideas, search, statusFilter, categoryFilter, dueSoonOnly, catById]);
+
+  // Na visão "Todas", as concluídas saem das seções agrupadas e vão
+  // para a seção recolhida no fim da listagem.
+  const completedVisible = useMemo(
+    () => (statusFilter === 'todas'
+      ? visibleIdeas.filter((i) => i.status === 'concluida')
+        .sort((a, b) => (b.completed_at || '').localeCompare(a.completed_at || ''))
+      : []),
+    [visibleIdeas, statusFilter],
+  );
 
   const sections = useMemo(() => {
-    const sorted = [...visibleIdeas].sort((a, b) => {
+    const source = statusFilter === 'todas'
+      ? visibleIdeas.filter((i) => i.status !== 'concluida')
+      : visibleIdeas;
+    const sorted = [...source].sort((a, b) => {
       const pa = PRIORITIES[a.priority].rank - PRIORITIES[b.priority].rank;
       if (pa !== 0) return pa;
       if (a.due_date && b.due_date) return a.due_date.localeCompare(b.due_date);
@@ -269,12 +342,24 @@ export default function App() {
       }
     }
     return [...groups.entries()].map(([title, items]) => ({ title, items }));
-  }, [visibleIdeas, groupBy, catById]);
+  }, [visibleIdeas, groupBy, catById, statusFilter]);
+
+  // Editar qualquer campo depois de uma falha encerra o estado
+  // "Tentar de novo": o próximo Salvar grava os campos como estão.
+  function clearSaveFailure() {
+    setSaveFailed(false);
+    lastSaveAttemptRef.current = null;
+  }
 
   // Edição manual de qualquer campo: marca para o Revisar não sobrescrever.
   function updateDraft(patch) {
     setDraft((prev) => ({ ...prev, ...patch }));
     setFieldsEdited(true);
+    clearSaveFailure();
+    // Mexer na data invalida o aviso de data passada pendente; os
+    // demais campos editados valem também para o "Manter data".
+    if ('dueDate' in patch) setPastDateDraft(null);
+    else setPastDateDraft((prev) => (prev ? { ...prev, ...patch } : prev));
   }
 
   function subjectIsKnown(name) {
@@ -322,6 +407,7 @@ export default function App() {
   //   do texto livre (se houver) ou do assunto + descritivo, mesclando sem
   //   apagar as edições manuais (mergeReview).
   function handleReview() {
+    if (savingRef.current) return;
     const fromFreeText = tab === 'texto' && freeText.trim();
     const sourceText = fromFreeText
       ? freeText
@@ -341,6 +427,7 @@ export default function App() {
       next = mergeReview(draft, result, sourceText);
     }
     setDraft(next);
+    clearSaveFailure();
     setShowNewSubject(Boolean(next.categoryName.trim()) && !subjectIsKnown(next.categoryName));
     setNotice('Revisado.');
   }
@@ -354,6 +441,8 @@ export default function App() {
     setShowNewSubject(false);
     setError('');
     setNotice('');
+    setPastDateDraft(null);
+    clearSaveFailure();
     setFormOpen(true);
   }
 
@@ -364,6 +453,8 @@ export default function App() {
     setDraft(emptyDraft());
     setFieldsEdited(false);
     setShowNewSubject(false);
+    setPastDateDraft(null);
+    clearSaveFailure();
     setError('');
   }
 
@@ -387,6 +478,16 @@ export default function App() {
   // edição manual nos campos): interpreta e grava direto; se não der para
   // interpretar, cai na revisão para conferir/ajustar antes de salvar.
   async function handleSaveTop() {
+    // Trava contra salvar duplicado: toque repetido durante a
+    // gravação não dispara outra.
+    if (savingRef.current) return;
+    // "Tentar de novo": repete exatamente a tentativa que falhou,
+    // sem reinterpretar o texto nem reperguntar a data passada.
+    if (saveFailed && lastSaveAttemptRef.current) {
+      const attempt = lastSaveAttemptRef.current;
+      await handleSave(attempt.draft, attempt.opts);
+      return;
+    }
     if (tab === 'texto' && !editingId && freeText.trim() && !fieldsEdited) {
       const result = interpretText(freeText, categories);
       // Texto aparentemente truncado: cai na revisão com aviso, em vez
@@ -413,14 +514,45 @@ export default function App() {
     await handleSave();
   }
 
-  async function handleSave(draftOverride) {
+  async function handleSave(draftOverride, opts = {}) {
+    if (savingRef.current) return;
     const current = draftOverride || draft;
+    // Na repetição ("Tentar de novo"), vale o contexto da tentativa
+    // original, mesmo se a aba tiver mudado depois da falha.
+    const attemptEditingId = 'editingId' in opts ? opts.editingId : editingId;
+    const attemptTab = opts.tab || tab;
     if (!current.categoryName.trim() || !current.description.trim()) {
       setError('Informe o assunto e o descritivo da ideia.');
       return;
     }
+    // Data já passada: avisa sem bloquear. "Manter data" salva como está;
+    // "Mudar para hoje" ajusta e salva. Item concluído não dispara o aviso.
+    const effectiveStatus = attemptEditingId ? current.status
+      : (attemptTab === 'formulario' ? 'pendente' : current.status);
+    if (!opts.skipPastDateCheck && current.dueDate
+      && current.dueDate < todayISO() && effectiveStatus !== 'concluida') {
+      setDraft(current);
+      setPastDateDraft(current);
+      clearSaveFailure();
+      setError('');
+      return;
+    }
+    // A partir daqui é gravação de verdade: trava síncrona contra
+    // toque duplicado e botões em "Salvando…" até a confirmação.
+    savingRef.current = true;
     setSaving(true);
+    setSaveFailed(false);
     setError('');
+    lastSaveAttemptRef.current = {
+      draft: current,
+      opts: {
+        ...opts,
+        skipPastDateCheck: true,
+        editingId: attemptEditingId,
+        tab: attemptTab,
+      },
+    };
+    let saved = false;
     try {
       const category = await ensureCategory(current.categoryName);
       const payload = {
@@ -432,35 +564,48 @@ export default function App() {
         due_date_suggested: Boolean(current.dueDateSuggested && current.dueDate),
         people: current.people.split(',').map((p) => p.trim()).filter(Boolean),
         priority: current.priority,
-        status: editingId ? current.status : (tab === 'formulario' ? 'pendente' : current.status),
+        status: attemptEditingId ? current.status
+          : (attemptTab === 'formulario' ? 'pendente' : current.status),
         alert: current.alert,
         alert_days_before: Number(current.alertDaysBefore) || 0,
       };
-      const previous = editingId ? ideas.find((i) => i.id === editingId) : null;
+      const previous = attemptEditingId
+        ? ideas.find((i) => i.id === attemptEditingId) : null;
       if (payload.status === 'concluida'
         && (!previous || previous.status !== 'concluida' || !previous.completed_at)) {
         payload.completed_at = new Date().toISOString();
       } else if (payload.status !== 'concluida' && previous?.status === 'concluida') {
         payload.completed_at = null;
       }
-      const query = editingId
-        ? supabase.from('ideas').update(payload).eq('id', editingId)
+      const query = attemptEditingId
+        ? supabase.from('ideas').update(payload).eq('id', attemptEditingId)
         : supabase.from('ideas').insert(payload);
       const { error: err } = await query;
       if (err) throw err;
-      setNotice(editingId ? 'Ideia atualizada.' : 'Ideia salva.');
+      saved = true;
+      clearSaveFailure();
+      setPastDateDraft(null);
+      setNotice(attemptEditingId ? 'Ideia atualizada.' : 'Ideia salva.');
       setDraft(emptyDraft());
       setFreeText('');
       setEditingId(null);
       setFieldsEdited(false);
       setShowNewSubject(false);
       setFormOpen(false);
-      await loadData();
     } catch (err) {
-      setError(err.message || 'Não consegui salvar a ideia.');
+      // Falhou: nada é limpo — texto livre, data e demais campos
+      // ficam intactos e o Salvar vira "Tentar de novo" no mesmo
+      // lugar (o aviso de data passada, se aberto, também fica).
+      setSaveFailed(true);
+      setError(`Não consegui salvar${err.message ? ` (${err.message})` : ''}. `
+        + 'Toque em Tentar de novo — o texto, a data e os demais campos ficaram como estavam.');
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
+    // Recarregar fora da trava: se a leitura falhar depois de gravar,
+    // não vira "Tentar de novo" (repetir duplicaria a ideia).
+    if (saved) await loadData();
   }
 
   // Desfazer fica poucos segundos; uma ação nova substitui o aviso.
@@ -486,7 +631,9 @@ export default function App() {
     }).eq('id', idea.id);
     if (err) { setError(err.message); return; }
     if (done) {
-      setNotice('Ideia reaberta.');
+      // Reabrir em um toque: aviso curto com Desfazer (restaura o
+      // estado concluído com a data fim anterior).
+      showUndo({ kind: 'reaberta', idea, prevCompletedAt: idea.completed_at });
     } else {
       // Concluir pelo ícone: aviso curto com Desfazer (volta ao
       // status anterior, não só a pendente).
@@ -505,6 +652,94 @@ export default function App() {
     await loadData();
   }
 
+  // Adiar em um toque: item de hoje/atrasado passa para amanhã sem
+  // abrir a edição, com Desfazer restaurando a data anterior.
+  async function postponeIdea(idea) {
+    const tomorrow = addDaysISO(todayISO(), 1);
+    const { error: err } = await supabase.from('ideas')
+      .update({ due_date: tomorrow, due_date_suggested: false })
+      .eq('id', idea.id);
+    if (err) { setError(err.message); return; }
+    showUndo({
+      kind: 'adiada', idea,
+      prevDueDate: idea.due_date,
+      prevSuggested: idea.due_date_suggested,
+    });
+    await loadData();
+  }
+
+  // Prioridade em um toque: tocar no selo do cartão em aberto alterna
+  // baixa → média → crítica → baixa sem abrir a edição, persiste no
+  // Supabase e mostra "Prioridade: … · Desfazer" por ~7 segundos.
+  // Cartão concluído não alterna (o selo dele nem é botão).
+  async function cyclePriority(idea) {
+    if (idea.status === 'concluida') return;
+    if (priorityUpdatingRef.current.has(idea.id)) return;
+    const prevPriority = idea.priority;
+    const nextPriority = PRIORITY_CYCLE[prevPriority];
+    if (!nextPriority) return;
+    priorityUpdatingRef.current.add(idea.id);
+    setPriorityUpdating(new Set(priorityUpdatingRef.current));
+    setError('');
+    try {
+      const { error: err } = await supabase.from('ideas')
+        .update({ priority: nextPriority }).eq('id', idea.id);
+      if (err) throw err;
+      setIdeas((prev) => prev.map(
+        (i) => (i.id === idea.id ? { ...i, priority: nextPriority } : i),
+      ));
+      showUndo({
+        kind: 'prioridade',
+        idea: { ...idea, priority: nextPriority },
+        prevPriority,
+        nextPriority,
+      });
+    } catch {
+      setError('Não consegui mudar a prioridade. Toque no selo de novo.');
+    } finally {
+      priorityUpdatingRef.current.delete(idea.id);
+      setPriorityUpdating(new Set(priorityUpdatingRef.current));
+    }
+  }
+
+  // Copiar resumo em aberto: lista curta pronta para colar no WhatsApp.
+  async function copyOpenSummary() {
+    const open = ideas.filter((i) => i.status !== 'concluida')
+      .sort((a, b) => {
+        const pa = PRIORITIES[a.priority].rank - PRIORITIES[b.priority].rank;
+        if (pa !== 0) return pa;
+        if (a.due_date && b.due_date) return a.due_date.localeCompare(b.due_date);
+        if (a.due_date) return -1;
+        if (b.due_date) return 1;
+        return b.created_at.localeCompare(a.created_at);
+      });
+    const lines = open.map((i) => {
+      const when = i.due_date ? fmtDate(i.due_date).slice(0, 5) : 'sem data';
+      const subject = catById[i.category_id]?.name || 'Sem assunto';
+      const desc = i.description.replace(/\s+/g, ' ').trim();
+      const short = desc.length > 80 ? `${desc.slice(0, 79)}…` : desc;
+      return `${when} · ${subject} · ${short}`;
+    });
+    const text = [`Em aberto (${open.length}):`, ...lines].join('\n');
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setNotice('Resumo copiado.');
+    } catch {
+      setError('Não consegui copiar o resumo. Tente de novo.');
+    }
+  }
+
   async function handleUndo() {
     if (!undo) return;
     const state = undo;
@@ -513,6 +748,20 @@ export default function App() {
       ({ error: err } = await supabase.from('ideas').update({
         status: state.prevStatus,
         completed_at: null,
+      }).eq('id', state.idea.id));
+    } else if (state.kind === 'reaberta') {
+      ({ error: err } = await supabase.from('ideas').update({
+        status: 'concluida',
+        completed_at: state.prevCompletedAt,
+      }).eq('id', state.idea.id));
+    } else if (state.kind === 'adiada') {
+      ({ error: err } = await supabase.from('ideas').update({
+        due_date: state.prevDueDate,
+        due_date_suggested: state.prevSuggested,
+      }).eq('id', state.idea.id));
+    } else if (state.kind === 'prioridade') {
+      ({ error: err } = await supabase.from('ideas').update({
+        priority: state.prevPriority,
       }).eq('id', state.idea.id));
     } else {
       // Restaura o registro apagado com o mesmo id e as mesmas datas.
@@ -541,7 +790,16 @@ export default function App() {
       return;
     }
     dismissUndo();
-    setNotice(state.kind === 'concluida' ? 'Conclusão desfeita.' : 'Ideia restaurada.');
+    if (state.kind === 'prioridade') {
+      setIdeas((prev) => prev.map(
+        (i) => (i.id === state.idea.id ? { ...i, priority: state.prevPriority } : i),
+      ));
+      setNotice(`Prioridade: ${PRIORITIES[state.prevPriority].label.toLowerCase()}.`);
+      return;
+    }
+    setNotice(state.kind === 'concluida' ? 'Conclusão desfeita.'
+      : state.kind === 'reaberta' ? 'Reabertura desfeita.'
+        : state.kind === 'adiada' ? 'Adiamento desfeito.' : 'Ideia restaurada.');
     await loadData();
   }
 
@@ -553,6 +811,8 @@ export default function App() {
     setShowNewSubject(!catById[idea.category_id]);
     setError('');
     setNotice('');
+    setPastDateDraft(null);
+    clearSaveFailure();
     setFormOpen(true);
     setDraft({
       categoryName: catById[idea.category_id]?.name || '',
@@ -683,6 +943,23 @@ export default function App() {
           <input type="date" className="date-input" value={draft.dueDate || ''}
             onChange={(e) => updateDraft({ dueDate: e.target.value, dueDateSuggested: false })} />
         </label>
+        <div className="date-chips" role="group" aria-label="Datas rápidas">
+          {[['Hoje', 0], ['Amanhã', 1], ['+7 dias', 7]].map(([label, offset]) => {
+            const target = addDaysISO(todayISO(), offset);
+            const active = draft.dueDate === target && !draft.dueDateSuggested;
+            return (
+              <button key={label} type="button" aria-pressed={active}
+                title={active ? `Limpar data (${label.toLowerCase()})` : `Data: ${label.toLowerCase()}`}
+                aria-label={active ? `Limpar data ${label.toLowerCase()}` : `Definir data para ${label.toLowerCase()}`}
+                className={active ? 'chip-btn date-chip active' : 'chip-btn date-chip'}
+                onClick={() => updateDraft(active
+                  ? { dueDate: '', dueDateSuggested: false }
+                  : { dueDate: target, dueDateSuggested: false })}>
+                {label}
+              </button>
+            );
+          })}
+        </div>
         <div className="icon-group">
           <span className="field-label">Prioridade</span>
           <div className="btn-row">
@@ -746,6 +1023,122 @@ export default function App() {
     </div>
   );
 
+  const renderIdea = (idea) => {
+    const cat = catById[idea.category_id];
+    const color = categoryColor(cat, categories);
+    const done = idea.status === 'concluida';
+    const nextPriority = PRIORITY_CYCLE[idea.priority];
+    const peopleLabel = peopleChipLabel(idea.people);
+    return (
+  <article key={idea.id}
+    className={`idea-card${done ? ' done' : ''}${alertDue(idea) ? ' alert-due' : ''}`}
+    style={{ borderLeftColor: color }}>
+    <div className="card-actions">
+      <button title={done ? 'Reabrir' : 'Concluir'}
+        aria-label={`${done ? 'Reabrir' : 'Concluir'} ideia: ${idea.description}`}
+        className="mini-btn conclude" onClick={() => toggleComplete(idea)}>
+        <Icon d={done ? ICONS.reopen : ICONS.check} />
+      </button>
+      <button title="Editar" aria-label={`Editar ideia: ${idea.description}`} className="mini-btn"
+        onClick={() => startEdit(idea)}>
+        <Icon d={ICONS.pencil} />
+      </button>
+      <button title="Apagar" aria-label={`Apagar ideia: ${idea.description}`} className="mini-btn"
+        onClick={() => handleDelete(idea)}>
+        <Icon d={ICONS.trash} />
+      </button>
+    </div>
+    <div className="card-body">
+      <p className="description">{idea.description}</p>
+      <div className="meta">
+        <span className="tag" style={{ background: `${color}22`, color }}>
+          {cat?.name || 'Sem assunto'}
+        </span>
+        {done ? (
+          <span className="tag" style={{
+            background: PRIORITIES[idea.priority].bg,
+            color: PRIORITIES[idea.priority].color,
+          }}>{PRIORITIES[idea.priority].label}</span>
+        ) : (
+          <button type="button" className="tag priority-btn"
+            style={{
+              background: PRIORITIES[idea.priority].bg,
+              color: PRIORITIES[idea.priority].color,
+            }}
+            disabled={priorityUpdating.has(idea.id)}
+            title={`Prioridade ${PRIORITIES[idea.priority].label} — tocar para ${PRIORITIES[nextPriority].label}`}
+            aria-label={`Mudar prioridade de ${PRIORITIES[idea.priority].label} para ${PRIORITIES[nextPriority].label}: ${idea.description}`}
+            onClick={() => cyclePriority(idea)}>
+            {PRIORITIES[idea.priority].label}
+          </button>
+        )}
+        <span className="tag" style={{
+          background: STATUSES[idea.status].bg,
+          color: STATUSES[idea.status].color,
+        }}>{STATUSES[idea.status].label}</span>
+        {idea.due_date && (
+          <span className="meta-text">
+            {fmtDate(idea.due_date)}
+          </span>
+        )}
+        {idea.due_date && !done && (() => {
+          const rel = relativeDueLabel(idea.due_date);
+          return rel ? (
+            <span className={`relative-due${rel.overdue ? ' overdue' : ''}`}>
+              {rel.text}
+            </span>
+          ) : null;
+        })()}
+        {idea.due_date && idea.due_date_suggested && !done && (
+          <button type="button" className="suggested-badge"
+            title="Confirmar esta data"
+            aria-label={`Confirmar data sugerida ${fmtDate(idea.due_date)}: ${idea.description}`}
+            onClick={() => confirmSuggestedDate(idea)}>
+            <Icon d={ICONS.check} size={11} />
+            data sugerida · confirmar
+          </button>
+        )}
+        {!done && idea.due_date && idea.due_date <= todayISO() && (
+          <button type="button" className="postpone-btn"
+            title="Adiar para amanhã"
+            aria-label={`Adiar para amanhã: ${idea.description}`}
+            onClick={() => postponeIdea(idea)}>
+            <Icon d={ICONS.clock} size={11} />
+            adiar para amanhã
+          </button>
+        )}
+        {peopleLabel && (
+          <span className="people-chip" title={(idea.people || []).join(', ')}>
+            {peopleLabel}
+          </span>
+        )}
+        {(() => {
+          const badge = alertBadge(idea);
+          return badge ? (
+            <span className={`alert-badge${badge.sent ? ' sent' : ''}${alertDue(idea) && !badge.sent ? ' due' : ''}`}
+              title={badge.sent ? 'Alerta já enviado' : `Alerta em ${badge.text.slice(7)}`}>
+              <Icon d={ICONS.bell} size={11} /> {badge.text}
+            </span>
+          ) : null;
+        })()}
+        {done && (
+          <button type="button" className="reopen-btn"
+            title="Reabrir"
+            aria-label={`Reabrir ideia: ${idea.description}`}
+            onClick={() => toggleComplete(idea)}>
+            <Icon d={ICONS.reopen} size={11} />
+            reabrir
+          </button>
+        )}
+        {done && idea.completed_at && (
+          <span className="meta-text">fim {fmtDate(idea.completed_at)}</span>
+        )}
+      </div>
+    </div>
+  </article>
+);
+  };
+
   return (
     <div className="page">
       <header className="hero">
@@ -759,6 +1152,25 @@ export default function App() {
           <span><strong>{counters.critical}</strong> críticas</span>
           <span><strong>{counters.next7}</strong> em 7 dias</span>
           <span><strong>{counters.done}</strong> concluídas</span>
+          {counters.dueSoon > 0 && (
+            <button type="button"
+              className={dueSoonOnly ? 'due-soon-badge active' : 'due-soon-badge'}
+              aria-pressed={dueSoonOnly}
+              aria-label={dueSoonOnly
+                ? 'Limpar filtro de hoje e atrasadas'
+                : `Filtrar ${counters.dueSoon} ideia(s) de hoje ou atrasadas`}
+              onClick={() => setDueSoonOnly((v) => !v)}>
+              hoje/atrasadas: <strong>{counters.dueSoon}</strong>
+            </button>
+          )}
+          {counters.open > 0 && (
+            <button type="button" className="copy-btn"
+              title="Copiar resumo dos itens em aberto"
+              aria-label="Copiar resumo dos itens em aberto"
+              onClick={copyOpenSummary}>
+              <Icon d={ICONS.copy} size={13} /> copiar resumo
+            </button>
+          )}
           <button className="logout" onClick={() => supabase.auth.signOut()}>Sair</button>
         </div>
       </header>
@@ -773,6 +1185,10 @@ export default function App() {
 
       {formOpen && (
         <section className="panel">
+        {/* Durante a gravação o formulário inteiro trava (abas, fechar,
+            campos e botões), para o toque duplicado não duplicar a ideia
+            nem uma edição no meio do caminho ser apagada na confirmação. */}
+        <fieldset className="form-lock" disabled={saving}>
           <div className="panel-head">
             <div className="tabs">
               <button className={tab === 'texto' ? 'tab active' : 'tab'}
@@ -786,13 +1202,39 @@ export default function App() {
             </button>
           </div>
           <div className="action-row top">
-            <button className="secondary review-btn" onClick={handleReview}>
-              Revisar
+            <button className="secondary review-btn" onClick={handleReview}
+              disabled={saving}>
+              {saving ? 'Salvando…' : 'Revisar'}
             </button>
             <button className="primary save" onClick={handleSaveTop} disabled={saving}>
-              {saving ? 'Salvando...' : editingId ? 'Salvar alterações' : 'Salvar ideia'}
+              {saving ? 'Salvando…'
+                : saveFailed ? 'Tentar de novo'
+                  : editingId ? 'Salvar alterações' : 'Salvar ideia'}
             </button>
           </div>
+          {pastDateDraft && (
+            <div className="past-date-prompt" role="alert">
+              <span>Essa data já passou ({fmtDate(pastDateDraft.dueDate)}), manter?</span>
+              <button type="button" className="secondary" disabled={saving}
+                onClick={() => handleSave(pastDateDraft,
+                  { skipPastDateCheck: true, pastChoice: 'manter' })}>
+                {saving && lastSaveAttemptRef.current?.opts?.pastChoice === 'manter'
+                  ? 'Salvando…'
+                  : saveFailed && lastSaveAttemptRef.current?.opts?.pastChoice === 'manter'
+                    ? 'Tentar de novo' : 'Manter data'}
+              </button>
+              <button type="button" className="secondary" disabled={saving}
+                onClick={() => handleSave(
+                  { ...pastDateDraft, dueDate: todayISO(), dueDateSuggested: false },
+                  { skipPastDateCheck: true, pastChoice: 'hoje' },
+                )}>
+                {saving && lastSaveAttemptRef.current?.opts?.pastChoice === 'hoje'
+                  ? 'Salvando…'
+                  : saveFailed && lastSaveAttemptRef.current?.opts?.pastChoice === 'hoje'
+                    ? 'Tentar de novo' : 'Mudar para hoje'}
+              </button>
+            </div>
+          )}
           {tab === 'texto' && (
             <>
               <p className="free-hint">
@@ -808,11 +1250,16 @@ export default function App() {
                 </span>
                 <textarea className="free-text" rows={6} value={freeText}
                   placeholder="Dite ou escreva a ideia"
-                  onChange={(e) => setFreeText(e.target.value)} />
+                  onChange={(e) => {
+                    setFreeText(e.target.value);
+                    clearSaveFailure();
+                    setPastDateDraft(null);
+                  }} />
               </div>
             </>
           )}
           {draftFields}
+        </fieldset>
         </section>
       )}
 
@@ -875,90 +1322,35 @@ export default function App() {
       ) : sections.map((section) => (
         <section key={section.title} className="group">
           <h2>{section.title}</h2>
-          {section.items.map((idea) => {
-            const cat = catById[idea.category_id];
-            const color = categoryColor(cat, categories);
-            const done = idea.status === 'concluida';
-            return (
-              <article key={idea.id}
-                className={`idea-card${done ? ' done' : ''}${alertDue(idea) ? ' alert-due' : ''}`}
-                style={{ borderLeftColor: color }}>
-                <div className="card-actions">
-                  <button title={done ? 'Reabrir' : 'Concluir'}
-                    aria-label={done ? 'Reabrir' : 'Concluir'}
-                    className="mini-btn conclude" onClick={() => toggleComplete(idea)}>
-                    <Icon d={done ? ICONS.reopen : ICONS.check} />
-                  </button>
-                  <button title="Editar" aria-label="Editar" className="mini-btn"
-                    onClick={() => startEdit(idea)}>
-                    <Icon d={ICONS.pencil} />
-                  </button>
-                  <button title="Apagar" aria-label="Apagar" className="mini-btn"
-                    onClick={() => handleDelete(idea)}>
-                    <Icon d={ICONS.trash} />
-                  </button>
-                </div>
-                <div className="card-body">
-                  <p className="description">{idea.description}</p>
-                  <div className="meta">
-                    <span className="tag" style={{ background: `${color}22`, color }}>
-                      {cat?.name || 'Sem assunto'}
-                    </span>
-                    <span className="tag" style={{
-                      background: PRIORITIES[idea.priority].bg,
-                      color: PRIORITIES[idea.priority].color,
-                    }}>{PRIORITIES[idea.priority].label}</span>
-                    <span className="tag" style={{
-                      background: STATUSES[idea.status].bg,
-                      color: STATUSES[idea.status].color,
-                    }}>{STATUSES[idea.status].label}</span>
-                    {idea.due_date && (
-                      <span className="meta-text">
-                        {fmtDate(idea.due_date)}
-                      </span>
-                    )}
-                    {idea.due_date && !done && (() => {
-                      const rel = relativeDueLabel(idea.due_date);
-                      return rel ? (
-                        <span className={`relative-due${rel.overdue ? ' overdue' : ''}`}>
-                          {rel.text}
-                        </span>
-                      ) : null;
-                    })()}
-                    {idea.due_date && idea.due_date_suggested && !done && (
-                      <button type="button" className="suggested-badge"
-                        title="Confirmar esta data"
-                        aria-label={`Confirmar data sugerida ${fmtDate(idea.due_date)}: ${idea.description}`}
-                        onClick={() => confirmSuggestedDate(idea)}>
-                        <Icon d={ICONS.check} size={11} />
-                        data sugerida · confirmar
-                      </button>
-                    )}
-                    {(idea.people || []).length > 0 && (
-                      <span className="meta-text">{idea.people.join(', ')}</span>
-                    )}
-                    {idea.alert && !done && (
-                      <span className={`meta-text${alertDue(idea) ? ' alert-text' : ''}`}>
-                        <Icon d={ICONS.bell} size={12} /> alerta {idea.alert_days_before}d antes
-                      </span>
-                    )}
-                    {done && idea.completed_at && (
-                      <span className="meta-text">fim {fmtDate(idea.completed_at)}</span>
-                    )}
-                  </div>
-                </div>
-              </article>
-            );
-          })}
+          {section.items.map(renderIdea)}
         </section>
       ))}
+      {completedVisible.length > 0 && (
+        <section className="group done-group">
+          <button type="button" className="done-toggle"
+            aria-expanded={doneOpen || Boolean(search.trim())}
+            onClick={() => setDoneOpen((v) => !v)}>
+            <span>Concluídas ({completedVisible.length}){completedVisible[0]?.completed_at
+              ? ` · ${lastCompletionLabel(completedVisible[0].completed_at)}` : ''}</span>
+            <span className={(doneOpen || search.trim()) ? 'done-chevron open' : 'done-chevron'}>
+              <Icon d={ICONS.chevronDown} size={15} />
+            </span>
+          </button>
+          {(doneOpen || search.trim()) && completedVisible.map(renderIdea)}
+        </section>
+      )}
       </>
       )}
 
       {undo && (
         <div className="undo-toast" role="status">
           <p className="undo-text">
-            <strong>{undo.kind === 'concluida' ? 'Concluída.' : 'Ideia apagada.'}</strong>{' '}
+            <strong>{undo.kind === 'concluida' ? 'Concluída.'
+              : undo.kind === 'reaberta' ? 'Reaberta.'
+                : undo.kind === 'adiada' ? 'Adiado para amanhã.'
+                  : undo.kind === 'prioridade'
+                    ? `Prioridade: ${PRIORITIES[undo.nextPriority].label.toLowerCase()}`
+                    : 'Ideia apagada.'}</strong>{' '}
             <span>{undo.idea.description}</span>
           </p>
           <button type="button" className="undo-btn" onClick={handleUndo}>

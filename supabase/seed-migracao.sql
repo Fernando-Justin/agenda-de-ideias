@@ -1,6 +1,6 @@
--- Agenda de Ideias — migração atualizada em 21/12/2026 à noite (4 assuntos, 12 ideias: 4 em aberto, 8 concluídas)
--- Conferido no aplicativo em 21/12/2026: o item de Trabalho de 27/12 (layout cadastro
--- de assuntos) foi concluído em 21/12/2026; os demais seguem como estavam.
+-- Agenda de Ideias — migração atualizada em 24/12/2026 (4 assuntos, 11 ideias: 1 em aberto, 10 concluídas)
+-- Conferido no aplicativo em 24/12/2026: em aberto só Franca 07/01/2027 (Trabalho);
+-- encanador concluído em 23/12/2026; item do Paulo Junior não consta mais.
 -- Idempotente: não duplica.
 -- Troque o e-mail abaixo pelo e-mail do seu usuário do Supabase e rode no SQL Editor.
 do $$
@@ -26,10 +26,17 @@ begin
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
   select v_user_id,v_cat,'Amanhã cedo vou ter agenda com a minha Squad','Ter agenda com a minha Squad amanhã cedo',date '2026-12-15',false,{},'media','concluida',false,1,to_timestamp(1797289536981/1000.0),to_timestamp(1797289490286/1000.0),to_timestamp(1797289536981/1000.0)
   where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Amanhã cedo vou ter agenda com a minha Squad');
-  select id into v_cat from public.categories where user_id=v_user_id and name='Viagem';
+  select id into v_cat from public.categories where user_id=v_user_id and name='Trabalho';
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
-  select v_user_id,v_cat,'Fazer uma viagem para Franca','Viajar para Franca',date '2027-01-07',false,{},'media','pendente',true,1,null,to_timestamp(1797289901107/1000.0),to_timestamp(1797440457706/1000.0)
-  where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Fazer uma viagem para Franca');
+  select v_user_id,v_cat,'Viagem a trabalho para Franca para a Liquidação Fantastica da Magalu','Planejar a viagem a trabalho',date '2027-01-07',false,{},'media','pendente',true,1,null,to_timestamp(1797289901107/1000.0),to_timestamp(1797289901107/1000.0)
+  where not exists (select 1 from public.ideas where user_id=v_user_id and description in ('Viagem a trabalho para Franca para a Liquidação Fantastica da Magalu','Fazer uma viagem para Franca'));
+  -- Sincroniza a linha antiga da Franca (Viagem/'Fazer uma viagem para Franca'), se já migrada.
+  update public.ideas
+     set category_id=v_cat,
+         description='Viagem a trabalho para Franca para a Liquidação Fantastica da Magalu',
+         objective='Planejar a viagem a trabalho',
+         due_date=date '2027-01-07', status='pendente', alert=true, alert_days_before=1
+   where user_id=v_user_id and description='Fazer uma viagem para Franca';
   select id into v_cat from public.categories where user_id=v_user_id and name='Trabalho';
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
   select v_user_id,v_cat,'Subir o aplicativo em produção amanhã às 10h00 da manhã e falar com Marcelo pra ele preparar tudo pra subir em produção','Subir o aplicativo em produção amanhã às 10h00 da manhã',date '2026-12-15',false,array['Marcelo'],'critica','concluida',false,1,to_timestamp(1797440416696/1000.0),to_timestamp(1797290077267/1000.0),to_timestamp(1797440416696/1000.0)
@@ -50,19 +57,26 @@ Ajustar para gravar a data fim quando clicar em concluir outro ponto aqui é o c
   where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Na tela de cadastro e edição de ideias vamos ajustar o layout o botão de revisar sempre tem que ser apresentado antes de salvar e ao revisar tem que já posicionar em cima de salvar uma forma simples com relação ao campo de data ele tá muito grande tá ocupando uma área muito grande na edição é pra reduzir o máximo que consiga possível mas que seja legível tem botões tem informações que você também pode tirar do tipo sugerir os campos de de objetivos esses pessoas datas prioridade status deve ser bastante reduzido tem que ser apresentado de uma forma bastante discreta os botões Zinho também cê pode transformar eles em em ícones igual foi feito na tela de consulta na tela principal tanto o campo e quando eu abria a tela de edição de de visualizar os registros deve sumir desaparecer e só aparecer quando salvar ou fechar a tela e volta a tela normal');
   select id into v_cat from public.categories where user_id=v_user_id and name='Casa';
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
-  select v_user_id,v_cat,'Contratar um encanador pra arrumar o registro do chuveiro. Aparentemente o chuveiro está vazando e pegando aos pisos do banheiro, inclusive do banheiro social da suíte. Então contratar alguém pra dar uma olhada e corrigir esse vazamento.','Resolver pendência da casa',date '2026-12-25',false,{},'media','pendente',false,1,null,to_timestamp(1797563763491/1000.0),to_timestamp(1797563763491/1000.0)
+  select v_user_id,v_cat,'Contratar um encanador pra arrumar o registro do chuveiro. Aparentemente o chuveiro está vazando e pegando aos pisos do banheiro, inclusive do banheiro social da suíte. Então contratar alguém pra dar uma olhada e corrigir esse vazamento.','Resolver pendência da casa',date '2027-01-13',false,{},'media','concluida',false,1,to_timestamp(1798036958187/1000.0),to_timestamp(1797563763491/1000.0),to_timestamp(1798036958187/1000.0)
   where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Contratar um encanador pra arrumar o registro do chuveiro. Aparentemente o chuveiro está vazando e pegando aos pisos do banheiro, inclusive do banheiro social da suíte. Então contratar alguém pra dar uma olhada e corrigir esse vazamento.');
+  -- Se a migração anterior já rodou, o insert acima não altera a linha existente;
+  -- esta atualização sincroniza a conclusão do encanador feita em 23/12/2026.
+  update public.ideas
+     set status='concluida', due_date=date '2027-01-13',
+         completed_at=to_timestamp(1798036958187/1000.0),
+         updated_at=greatest(updated_at, to_timestamp(1798036958187/1000.0))
+   where user_id=v_user_id and category_id=v_cat
+     and description='Contratar um encanador pra arrumar o registro do chuveiro. Aparentemente o chuveiro está vazando e pegando aos pisos do banheiro, inclusive do banheiro social da suíte. Então contratar alguém pra dar uma olhada e corrigir esse vazamento.';
   select id into v_cat from public.categories where user_id=v_user_id and name='Trabalho';
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
   select v_user_id,v_cat,'Eu queria que você melhorasse o layout também da tela de cadastro de assuntos, algo bem sutil, pequenininha e discreto, e confirmar antes de','Resolver pendência do trabalho',date '2026-12-27',true,{},'media','concluida',false,1,to_timestamp(1797870861548/1000.0),to_timestamp(1797786841026/1000.0),to_timestamp(1797870861548/1000.0)
   where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Eu queria que você melhorasse o layout também da tela de cadastro de assuntos, algo bem sutil, pequenininha e discreto, e confirmar antes de');
   select id into v_cat from public.categories where user_id=v_user_id and name='Trabalho';
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
-  select v_user_id,v_cat,'Segunda-feira vou ter uma agenda de todo o escopo do ano até o final de 2026.','Resolver pendência do trabalho',date '2026-12-21',false,{},'media','pendente',true,1,null,to_timestamp(1797787153518/1000.0),to_timestamp(1797787349931/1000.0)
+  select v_user_id,v_cat,'Segunda-feira vou ter uma agenda de todo o escopo do ano até o final de 2026.','Resolver pendência do trabalho',date '2026-12-21',false,{},'media','concluida',true,1,to_timestamp(1797905729564/1000.0),to_timestamp(1797787153518/1000.0),to_timestamp(1797905729564/1000.0)
   where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Segunda-feira vou ter uma agenda de todo o escopo do ano até o final de 2026.');
-  select id into v_cat from public.categories where user_id=v_user_id and name='Trabalho';
-  insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
-  select v_user_id,v_cat,'Falar amanhã com Paulo Junior','Resolver pendência do trabalho',date '2026-12-22',false,array['Paulo Junior'],'media','pendente',false,1,null,to_timestamp(1797902828433/1000.0),to_timestamp(1797902828433/1000.0)
-  where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Falar amanhã com Paulo Junior');
-  raise notice 'Seed atualizado concluído: 4 assuntos, 12 ideias.';
+  -- Item 'Falar amanhã com Paulo Junior' não consta mais no aplicativo em 24/12/2026;
+  -- remove a linha se uma migração anterior a criou.
+  delete from public.ideas where user_id=v_user_id and description='Falar amanhã com Paulo Junior';
+  raise notice 'Seed atualizado concluído: 4 assuntos, 11 ideias (1 em aberto, 10 concluídas).';
 end $$;

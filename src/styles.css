@@ -34,11 +34,28 @@ body {
 .hero h1 { margin: 6px 0 10px; font-size: 1.55rem; }
 .counters { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: .88rem; align-items: center; }
 .counters strong { font-size: 1.05rem; }
+/* Selo discreto "hoje/atrasadas" junto aos contadores: tocar filtra. */
+.due-soon-badge {
+  background: rgba(255,255,255,.18); color: #fff;
+  border: 1px solid rgba(255,255,255,.4); border-radius: 999px;
+  padding: 3px 12px; cursor: pointer; font-size: .82rem;
+}
+.due-soon-badge strong { font-size: .95rem; }
+.due-soon-badge.active { background: #fff; color: #9d174d; border-color: #fff; }
+.due-soon-badge:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .logout {
   margin-left: auto; background: rgba(255,255,255,.18); color: #fff;
   border: 1px solid rgba(255,255,255,.4); border-radius: 999px;
   padding: 3px 12px; cursor: pointer; font-size: .8rem;
 }
+/* Copiar resumo em aberto, discreto junto aos contadores. */
+.copy-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  background: rgba(255,255,255,.18); color: #fff;
+  border: 1px solid rgba(255,255,255,.4); border-radius: 999px;
+  padding: 3px 12px; cursor: pointer; font-size: .8rem;
+}
+.copy-btn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 
 .panel, .toolbar {
   background: #fff; border-radius: 16px; padding: 12px 14px; margin-bottom: 12px;
@@ -59,6 +76,10 @@ body {
   flex: 0 0 auto; padding: 4px 14px; font-size: .82rem; border-radius: 8px;
 }
 .review-btn { flex: 0 0 auto; padding: 8px 16px; font-weight: 600; }
+.secondary:disabled { opacity: .6; cursor: wait; }
+/* Trava do formulário durante a gravação (fieldset desabilitado):
+   sem borda/margem próprias, só o bloqueio dos controles. */
+.form-lock { border: 0; margin: 0; padding: 0; min-width: 0; }
 .free-hint { margin: 0 0 2px; font-size: .82rem; color: #64748b; }
 .mic-hint {
   display: flex; align-items: center; gap: 5px;
@@ -124,6 +145,10 @@ body {
 }
 .date-field { flex: 0 0 auto; }
 .date-input { width: 156px; height: 32px; }
+/* Chips discretos de data rápida ao lado do campo compacto. */
+.date-chips { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+.date-chip { min-height: 32px; }
+.date-chip:focus-visible { outline: 2px solid #7c3aed; outline-offset: 1px; }
 .icon-group { display: grid; gap: 3px; }
 .choice-btn { width: 30px; height: 28px; }
 .choice-btn:disabled { opacity: .45; cursor: default; }
@@ -133,6 +158,14 @@ body {
   font-size: .72rem; color: #94a3b8; font-weight: 600;
   text-transform: none; letter-spacing: 0;
 }
+
+/* Aviso curto de data já passada ao salvar, sem bloquear. */
+.past-date-prompt {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  background: #fef3c7; border: 1px solid #f59e0b; color: #92400e;
+  border-radius: 10px; padding: 7px 10px; margin-bottom: 8px; font-size: .85rem;
+}
+.past-date-prompt .secondary { background: #fff; border-color: #f59e0b; color: #92400e; }
 
 .error { color: #b91c1c; font-size: .9rem; }
 .notice { color: #047857; font-size: .9rem; }
@@ -173,13 +206,19 @@ body {
 .idea-card.done { opacity: .72; }
 .idea-card.done .description { text-decoration: line-through; }
 .idea-card.alert-due { outline: 2px solid #f59e0b; }
-.card-actions { display: flex; flex-direction: column; gap: 4px; }
+.card-actions { display: flex; flex-direction: column; gap: 2px; }
+/* Ícone continua discreto; a área tocável cresce para ~40px. */
 .mini-btn {
-  width: 24px; height: 24px; display: grid; place-items: center;
+  width: 40px; height: 40px; min-width: 40px; min-height: 40px;
+  display: grid; place-items: center;
   border: 0; background: transparent; color: #94a3b8; cursor: pointer;
-  border-radius: 6px; font-size: 14px;
+  border-radius: 10px; font-size: 14px; padding: 0;
 }
 .mini-btn:hover { background: #f1f5f9; color: #475569; }
+.mini-btn:focus-visible {
+  outline: 2px solid #7c3aed; outline-offset: 1px;
+  background: #f1f5f9; color: #475569;
+}
 .mini-btn.conclude { color: #059669; }
 .mini-btn.danger { color: #dc2626; }
 .card-body { flex: 1; min-width: 0; }
@@ -189,6 +228,21 @@ body {
   font-size: .72rem; font-weight: 700; border-radius: 999px; padding: 2px 8px;
 }
 .meta-text { font-size: .78rem; color: #64748b; display: inline-flex; gap: 3px; align-items: center; }
+/* Pessoas citadas no cartão: chip discreto "com Nome" / "com Nome +1". */
+.people-chip {
+  font-size: .72rem; font-weight: 600; color: #475569;
+  background: #f1f5f9; border: 1px solid #e2e8f0;
+  border-radius: 999px; padding: 2px 8px;
+}
+/* Selo de prioridade tocável (só cartão em aberto): visual de selo,
+   área tocável ampliada para alternar em um toque. */
+.priority-btn {
+  border: 0; cursor: pointer; font-family: inherit;
+  min-height: 34px; padding: 6px 12px;
+}
+.priority-btn:hover { filter: brightness(.96); }
+.priority-btn:focus-visible { outline: 2px solid #7c3aed; outline-offset: 1px; }
+.priority-btn:disabled { opacity: .6; cursor: wait; }
 .alert-text { color: #b45309; font-weight: 700; }
 /* Prazo relativo discreto ao lado da data, nos itens em aberto. */
 .relative-due {
@@ -206,7 +260,48 @@ body {
   font-size: .72rem; font-weight: 700; cursor: pointer;
 }
 
-/* Aviso curto com Desfazer após concluir ou apagar. */
+/* Adiar em um toque, só no cartão de hoje/atrasado. */
+.postpone-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid #c4b5fd; background: #f5f3ff; color: #6d28d9;
+  border-radius: 999px; padding: 2px 8px;
+  font-size: .72rem; font-weight: 700; cursor: pointer;
+}
+.postpone-btn:focus-visible { outline: 2px solid #7c3aed; outline-offset: 1px; }
+
+/* Selo discreto de alerta pedido, com a data do aviso. */
+.alert-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid #f59e0b; background: #fffbeb; color: #92400e;
+  border-radius: 999px; padding: 2px 8px;
+  font-size: .72rem; font-weight: 700;
+}
+.alert-badge.due { background: #fef3c7; color: #b45309; }
+.alert-badge.sent {
+  border-color: #e2e8f0; background: #f8fafc; color: #94a3b8; font-weight: 600;
+}
+
+/* Reabrir concluída em um toque, na seção recolhida. */
+.reopen-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid #a7f3d0; background: #ecfdf5; color: #047857;
+  border-radius: 999px; padding: 4px 10px; min-height: 28px;
+  font-size: .72rem; font-weight: 700; cursor: pointer;
+}
+.reopen-btn:focus-visible { outline: 2px solid #7c3aed; outline-offset: 1px; }
+
+/* Concluídas recolhidas: só contagem e última conclusão. */
+.done-toggle {
+  display: flex; align-items: center; justify-content: space-between;
+  width: 100%; border: 0; background: transparent; cursor: pointer;
+  font-size: .95rem; font-weight: 700; color: #5b21b6;
+  margin: 16px 2px 8px; padding: 4px 0; text-align: left;
+}
+.done-toggle:focus-visible { outline: 2px solid #7c3aed; outline-offset: 2px; border-radius: 8px; }
+.done-chevron { display: inline-flex; transition: transform .15s ease; }
+.done-chevron.open { transform: rotate(180deg); }
+
+/* Aviso curto com Desfazer após concluir, apagar ou adiar. */
 .undo-toast {
   position: fixed; left: 16px; right: 16px;
   bottom: calc(16px + env(safe-area-inset-bottom));
