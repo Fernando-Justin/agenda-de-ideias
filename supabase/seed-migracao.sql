@@ -1,6 +1,7 @@
 -- Agenda de Ideias — migração atualizada em 24/12/2026 (4 assuntos, 11 ideias: 1 em aberto, 10 concluídas)
 -- Conferido no aplicativo em 24/12/2026: em aberto só Franca 07/01/2027 (Trabalho);
--- encanador concluído em 23/12/2026; item do Paulo Junior não consta mais.
+-- encanador concluído em 23/12/2026; item do Paulo Junior não consta mais;
+-- Franca com Lucas citado (conferido no empacotamento de 24/12/2026).
 -- Idempotente: não duplica.
 -- Troque o e-mail abaixo pelo e-mail do seu usuário do Supabase e rode no SQL Editor.
 do $$
@@ -28,15 +29,22 @@ begin
   where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Amanhã cedo vou ter agenda com a minha Squad');
   select id into v_cat from public.categories where user_id=v_user_id and name='Trabalho';
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
-  select v_user_id,v_cat,'Viagem a trabalho para Franca para a Liquidação Fantastica da Magalu','Planejar a viagem a trabalho',date '2027-01-07',false,{},'media','pendente',true,1,null,to_timestamp(1797289901107/1000.0),to_timestamp(1797289901107/1000.0)
+  select v_user_id,v_cat,'Viagem a trabalho para Franca para a Liquidação Fantastica da Magalu','Planejar a viagem a trabalho',date '2027-01-07',false,array['Lucas'],'media','pendente',true,1,null,to_timestamp(1797289901107/1000.0),to_timestamp(1798135695283/1000.0)
   where not exists (select 1 from public.ideas where user_id=v_user_id and description in ('Viagem a trabalho para Franca para a Liquidação Fantastica da Magalu','Fazer uma viagem para Franca'));
-  -- Sincroniza a linha antiga da Franca (Viagem/'Fazer uma viagem para Franca'), se já migrada.
+  -- Sincroniza a linha da Franca já migrada (descrição antiga ou atual,
+  -- inclusive a pessoa citada, Lucas, registrada em 24/12/2026).
   update public.ideas
      set category_id=v_cat,
          description='Viagem a trabalho para Franca para a Liquidação Fantastica da Magalu',
          objective='Planejar a viagem a trabalho',
-         due_date=date '2027-01-07', status='pendente', alert=true, alert_days_before=1
-   where user_id=v_user_id and description='Fazer uma viagem para Franca';
+         due_date=date '2027-01-07', due_date_suggested=false,
+         people=array['Lucas'], priority='media',
+         status='pendente', alert=true, alert_days_before=1,
+         completed_at=null,
+         updated_at=greatest(updated_at, to_timestamp(1798135695283/1000.0))
+   where user_id=v_user_id and description in
+     ('Fazer uma viagem para Franca',
+      'Viagem a trabalho para Franca para a Liquidação Fantastica da Magalu');
   select id into v_cat from public.categories where user_id=v_user_id and name='Trabalho';
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
   select v_user_id,v_cat,'Subir o aplicativo em produção amanhã às 10h00 da manhã e falar com Marcelo pra ele preparar tudo pra subir em produção','Subir o aplicativo em produção amanhã às 10h00 da manhã',date '2026-12-15',false,array['Marcelo'],'critica','concluida',false,1,to_timestamp(1797440416696/1000.0),to_timestamp(1797290077267/1000.0),to_timestamp(1797440416696/1000.0)

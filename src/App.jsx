@@ -197,6 +197,10 @@ export default function App() {
   const [fieldsEdited, setFieldsEdited] = useState(false);
   const [showNewSubject, setShowNewSubject] = useState(false);
   const subjectInputRef = useRef(null);
+  const freeTextRef = useRef(null);
+  const descriptionRef = useRef(null);
+  const [copied, setCopied] = useState(false);
+  const copiedTimer = useRef(null);
   const [editingId, setEditingId] = useState(null);
   // Aviso curto com Desfazer após concluir ou apagar pelo ícone.
   const [undo, setUndo] = useState(null);
@@ -213,6 +217,18 @@ export default function App() {
   // Prioridade em um toque: trava por cartão enquanto persiste.
   const [priorityUpdating, setPriorityUpdating] = useState(() => new Set());
   const priorityUpdatingRef = useRef(new Set());
+  // Gravação pelo microfone (Web Speech API, pt-BR): botão inicia o
+  // reconhecimento com resultados parciais ao vivo no campo; 6s sem
+  // nenhuma fala encerram e disparam o Revisar (que revisa e grava).
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef(null);
+  const listeningRef = useRef(false);
+  const silenceTimerRef = useRef(null);
+  const micBaseTextRef = useRef('');
+  const micFinalTextRef = useRef('');
+  const micLastTextRef = useRef('');
+  const micStopReasonRef = useRef(null); // 'manual' | 'silencio' | 'fatal'
+  const reviewRef = useRef(null);
 
   useEffect(() => {
     if (!supabaseConfigured) { setAuthLoading(false); return; }
@@ -239,6 +255,27 @@ export default function App() {
     }
     setLoading(false);
   }
+
+  // Ao abrir o cadastro (nova ideia ou edição), foco direto no campo
+  // de digitar/ditar, com cursor no campo ao abrir pelo toque.
+  useEffect(() => {
+    if (!formOpen) return undefined;
+    const raf = requestAnimationFrame(() => {
+      const el = tab === 'texto' ? freeTextRef.current : descriptionRef.current;
+      if (el) {
+        el.focus({ preventScroll: false });
+        const end = el.value.length;
+        try { el.setSelectionRange(end, end); } catch { /* campo sem seleção */ }
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+    // Só na abertura: trocar de aba à mão não rouba o foco de novo.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [formOpen]);
+
+  useEffect(() => () => {
+    if (copiedTimer.current) clearTimeout(copiedTimer.current);
+  }, []);
 
   useEffect(() => {
     if (session) loadData();
@@ -404,39 +441,203 @@ export default function App() {
     };
   }
 
-  // Botão Revisar (sempre ao lado do Salvar, sem sair da tela):
+  // Botão Revisar (sempre ao lado do Salvar, sem sair da tela): faz as
+  // 2 operações — revisa e grava automaticamente em seguida, sem um
+  // segundo toque no Salvar.
   // - Falar/escrever com texto livre e sem edição manual nos campos (e fora
   //   da edição): reinterpreta o texto livre por completo.
   // - Formulário, edição, ou campos já editados à mão: reinterpreta a partir
   //   do texto livre (se houver) ou do assunto + descritivo, mesclando sem
   //   apagar as edições manuais (mergeReview).
-  function handleReview() {
+  // Proteções mantidas: texto truncado ou interpretação que falha não
+  // gravam no escuro — caem na revisão com aviso para conferir e salvar;
+  // data já passada espera a escolha dele; a trava anti-duplicado e o
+  // "Tentar de novo" são os do handleSave.
+  async function handleReview(textOverride) {
     if (savingRef.current) return;
-    const fromFreeText = tab === 'texto' && freeText.trim();
+    // Revisar com o microfone aberto: encerra a gravação antes e usa o
+    // texto já reconhecido (o estado pode estar um passo atrás).
+    let override = typeof textOverride === 'string' ? textOverride : null;
+    if (listeningRef.current) {
+      if (override === null) override = micLastTextRef.current;
+      stopListening('manual');
+    }
+    const currentFreeText = override !== null ? override : freeText;
+    const fromFreeText = tab === 'texto' && currentFreeText.trim();
     const sourceText = fromFreeText
-      ? freeText
+      ? currentFreeText
       : `assunto ${draft.categoryName}, ${draft.description}`.trim();
     if (!fromFreeText && !draft.description.trim() && !draft.categoryName.trim()) {
       setError('Escreva ou dite a ideia começando pelo assunto.');
       return;
     }
     const result = interpretText(sourceText, categories);
-    if (!result) { setError('Escreva ou dite a ideia começando pelo assunto.'); return; }
+    if (!result) {
+      setError('Não consegui interpretar — confira os campos e salve.');
+      return;
+    }
     setError('');
     let next;
     if (fromFreeText && !editingId && !fieldsEdited) {
       next = { ...result, people: result.people.join(', ') };
-      setFieldsEdited(false);
     } else {
       next = mergeReview(draft, result, sourceText);
     }
     setDraft(next);
     clearSaveFailure();
     setShowNewSubject(Boolean(next.categoryName.trim()) && !subjectIsKnown(next.categoryName));
-    setNotice('Revisado.');
+    // Texto aparentemente truncado: só revisão, sem gravar direto.
+    // Marcar como revisado para o Salvar gravar os campos conferidos.
+    if (fromFreeText && looksTruncated(currentFreeText)) {
+      setFieldsEdited(true);
+      setNotice('O texto parece terminar incompleto — confira e salve.');
+      return;
+    }
+    if (!next.categoryName.trim() || !next.description.trim()) {
+      setFieldsEdited(true);
+      setNotice('Confira o assunto e o descritivo e salve.');
+      return;
+    }
+    setFieldsEdited(false);
+    setNotice('');
+    await handleSave(next);
+  }
+  // O temporizador de silêncio do microfone chama sempre a versão mais
+  // recente do Revisar (estado atual), com o texto reconhecido.
+  reviewRef.current = handleReview;
+
+  // --- Microfone: reconhecimento de fala no campo de texto livre ---
+  function clearSilenceTimer() {
+    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+    silenceTimerRef.current = null;
   }
 
+  function stopListening(reason) {
+    micStopReasonRef.current = reason;
+    clearSilenceTimer();
+    listeningRef.current = false;
+    setListening(false);
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      try { rec.stop(); } catch { /* já parado */ }
+    }
+  }
+
+  // 6s sem nenhuma fala: encerra a gravação e avança para a etapa de
+  // Revisão e Gravar. Campo vazio não grava nada: fica no cadastro
+  // com aviso discreto.
+  function handleSilenceTimeout() {
+    const text = micLastTextRef.current;
+    stopListening('silencio');
+    if (text.trim()) {
+      reviewRef.current?.(text);
+    } else {
+      setNotice('Não ouvi nenhuma fala. Toque no microfone e dite a ideia, '
+        + 'começando pelo assunto.');
+    }
+  }
+
+  function armSilenceTimer() {
+    clearSilenceTimer();
+    silenceTimerRef.current = setTimeout(handleSilenceTimeout, 6000);
+  }
+
+  function startListening() {
+    if (savingRef.current || listeningRef.current) return;
+    const SpeechRecognition = window.SpeechRecognition
+      || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setNotice('Este navegador não reconhece fala no app. '
+        + 'Dite pelo microfone do teclado.');
+      return;
+    }
+    const rec = new SpeechRecognition();
+    rec.lang = 'pt-BR';
+    rec.interimResults = true;
+    rec.continuous = true;
+    rec.maxAlternatives = 1;
+    micBaseTextRef.current = freeText.trim();
+    micFinalTextRef.current = '';
+    micLastTextRef.current = freeText;
+    micStopReasonRef.current = null;
+    rec.onresult = (event) => {
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const transcript = event.results[i][0]?.transcript || '';
+        if (event.results[i].isFinal) micFinalTextRef.current += transcript;
+        else interim += transcript;
+      }
+      const spoken = `${micFinalTextRef.current} ${interim}`.trim();
+      if (!spoken) return;
+      const base = micBaseTextRef.current;
+      const full = base ? `${base} ${spoken}` : spoken;
+      micLastTextRef.current = full;
+      setFreeText(full);
+      clearSaveFailure();
+      setPastDateDraft(null);
+      // Fala detectada (parcial ou final) reinicia os 6s de silêncio.
+      armSilenceTimer();
+    };
+    rec.onerror = (event) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        stopListening('fatal');
+        setNotice('Microfone não autorizado. Libere o microfone nas '
+          + 'permissões ou dite pelo microfone do teclado.');
+      } else if (event.error === 'audio-capture') {
+        stopListening('fatal');
+        setNotice('Não encontrei um microfone. Dite pelo microfone do teclado.');
+      }
+      // 'no-speech'/'aborted'/'network': quem decide é o onend/temporizador.
+    };
+    rec.onend = () => {
+      // Alguns navegadores (Safari) encerram sozinhos a cada pausa:
+      // enquanto ele não parou e o silêncio não completou 6s, retoma
+      // para a regra dos 6s valer do mesmo jeito.
+      if (listeningRef.current && !micStopReasonRef.current
+        && recognitionRef.current === rec) {
+        try { rec.start(); return; } catch { /* cai no encerramento abaixo */ }
+      }
+      if (recognitionRef.current === rec) {
+        clearSilenceTimer();
+        listeningRef.current = false;
+        setListening(false);
+        recognitionRef.current = null;
+      }
+    };
+    recognitionRef.current = rec;
+    listeningRef.current = true;
+    setListening(true);
+    setError('');
+    setNotice('');
+    try {
+      rec.start();
+    } catch {
+      stopListening('fatal');
+      setNotice('Não consegui iniciar o microfone. '
+        + 'Dite pelo microfone do teclado.');
+      return;
+    }
+    armSilenceTimer();
+    freeTextRef.current?.focus({ preventScroll: true });
+  }
+
+  function toggleListening() {
+    if (listeningRef.current) stopListening('manual');
+    else startListening();
+  }
+
+  // Fechar/desmontar com o microfone aberto: encerra sem avançar.
+  useEffect(() => () => {
+    clearSilenceTimer();
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    listeningRef.current = false;
+    if (rec) { try { rec.stop(); } catch { /* já parado */ } }
+  }, []);
+
   function openNew() {
+    if (listeningRef.current) stopListening('manual');
     setEditingId(null);
     setTab('texto');
     setFreeText('');
@@ -451,6 +652,7 @@ export default function App() {
   }
 
   function closeForm() {
+    if (listeningRef.current) stopListening('manual');
     setFormOpen(false);
     setEditingId(null);
     setFreeText('');
@@ -490,6 +692,11 @@ export default function App() {
     if (saveFailed && lastSaveAttemptRef.current) {
       const attempt = lastSaveAttemptRef.current;
       await handleSave(attempt.draft, attempt.opts);
+      return;
+    }
+    // Salvar com o microfone aberto: encerra e grava o já reconhecido.
+    if (listeningRef.current) {
+      await handleReview(micLastTextRef.current);
       return;
     }
     if (tab === 'texto' && !editingId && freeText.trim() && !fieldsEdited) {
@@ -739,6 +946,9 @@ export default function App() {
         document.body.removeChild(ta);
       }
       setNotice('Resumo copiado.');
+      setCopied(true);
+      if (copiedTimer.current) clearTimeout(copiedTimer.current);
+      copiedTimer.current = setTimeout(() => setCopied(false), 2000);
     } catch {
       setError('Não consegui copiar o resumo. Tente de novo.');
     }
@@ -930,7 +1140,7 @@ export default function App() {
         )}
       </div>
       <label className="wide">Ideia
-        <textarea rows={5} value={draft.description} placeholder="Descritivo da ideia"
+        <textarea ref={descriptionRef} rows={5} value={draft.description} placeholder="Descritivo da ideia"
           onChange={(e) => updateDraft({ description: e.target.value })} />
       </label>
       <label>Objetivo
@@ -1157,7 +1367,11 @@ export default function App() {
       <header className="hero">
         <div className="hero-top">
           <span className="hero-date">{headerDate}</span>
-          <span className="by-justin">By Justin</span>
+          <span className="hero-top-right">
+            <span className="by-justin">By Justin</span>
+            <button type="button" className="logout" title="Sair" aria-label="Sair"
+              onClick={() => supabase.auth.signOut()}>Sair</button>
+          </span>
         </div>
         <h1>Agenda de Ideias</h1>
         <div className="counters">
@@ -1189,10 +1403,9 @@ export default function App() {
               title="Copiar resumo dos itens em aberto"
               aria-label="Copiar resumo dos itens em aberto"
               onClick={copyOpenSummary}>
-              <Icon d={ICONS.copy} size={15} /> Copiar resumo
+              <Icon d={copied ? ICONS.check : ICONS.copy} size={16} />
             </button>
           )}
-          <button className="logout" onClick={() => supabase.auth.signOut()}>Sair</button>
         </div>
       </header>
 
@@ -1204,10 +1417,18 @@ export default function App() {
         <fieldset className="form-lock" disabled={saving}>
           <div className="panel-head">
             <div className="tabs">
-              <button className={tab === 'texto' ? 'tab active' : 'tab'}
-                onClick={() => setTab('texto')}>Falar / escrever</button>
-              <button className={tab === 'formulario' ? 'tab active' : 'tab'}
-                onClick={() => setTab('formulario')}>Formulário</button>
+              <button type="button" className={tab === 'texto' ? 'tab active' : 'tab'}
+                title="Falar / escrever" aria-label="Falar / escrever"
+                aria-pressed={tab === 'texto'}
+                onClick={() => setTab('texto')}>
+                <Icon d={ICONS.mic} size={15} /><Icon d={ICONS.pencil} size={15} />
+              </button>
+              <button type="button" className={tab === 'formulario' ? 'tab active' : 'tab'}
+                title="Formulário" aria-label="Formulário"
+                aria-pressed={tab === 'formulario'}
+                onClick={() => setTab('formulario')}>
+                <Icon d={ICONS.list} size={16} />
+              </button>
             </div>
             <button type="button" title="Fechar" aria-label="Fechar"
               className="icon-btn choice-btn" onClick={closeForm}>
@@ -1215,7 +1436,7 @@ export default function App() {
             </button>
           </div>
           <div className="action-row top">
-            <button className="secondary review-btn" onClick={handleReview}
+            <button className="secondary review-btn" onClick={() => handleReview()}
               disabled={saving}>
               {saving ? 'Salvando…' : 'Revisar'}
             </button>
@@ -1250,25 +1471,35 @@ export default function App() {
           )}
           {tab === 'texto' && (
             <>
-              <p className="free-hint">
-                Comece pelo assunto, depois dite ou escreva a ideia.
-              </p>
-              <p className="mic-hint">
-                <Icon d={ICONS.mic} size={13} />
-                Pode ditar pelo microfone do teclado — comece dizendo o assunto.
-              </p>
               <div className={freeText.trim() ? 'free-text-wrap has-text' : 'free-text-wrap'}>
                 <span className="mic-bg" aria-hidden="true">
                   <Icon d={ICONS.mic} size={110} />
                 </span>
-                <textarea className="free-text" rows={6} value={freeText}
-                  placeholder="Dite ou escreva a ideia"
+                <textarea ref={freeTextRef} className="free-text" rows={6} value={freeText}
+                  aria-label="Dite ou escreva a ideia, começando pelo assunto"
+                  placeholder="Assunto · dite ou escreva a ideia"
                   onChange={(e) => {
                     setFreeText(e.target.value);
+                    micLastTextRef.current = e.target.value;
                     clearSaveFailure();
                     setPastDateDraft(null);
                   }} />
+                <button type="button"
+                  className={listening ? 'mic-btn listening' : 'mic-btn'}
+                  title={listening ? 'Parar gravação' : 'Gravar pelo microfone'}
+                  aria-label={listening
+                    ? 'Ouvindo. Toque para parar a gravação'
+                    : 'Gravar ideia pelo microfone'}
+                  aria-pressed={listening}
+                  onClick={toggleListening}>
+                  <Icon d={ICONS.mic} size={20} />
+                </button>
               </div>
+              <p className="mic-status" role="status" aria-live="polite">
+                {listening
+                  ? 'Ouvindo… dite a ideia. Ao parar de falar, reviso e gravo.'
+                  : ''}
+              </p>
             </>
           )}
           {draftFields}
@@ -1291,11 +1522,17 @@ export default function App() {
           <div className="control-group">
             <span className="control-label">Status</span>
             <div className="btn-row">
-              {[['aberto', 'Em aberto'], ['concluidas', 'Concluídas'], ['todas', 'Todas']]
-                .map(([value, label]) => (
-                  <button key={value} aria-pressed={statusFilter === value}
-                    className={statusFilter === value ? 'chip-btn filter-chip active' : 'chip-btn filter-chip'}
-                    onClick={() => setStatusFilter(value)}>{label}</button>
+              {[['aberto', 'Em aberto', ICONS.clock],
+                ['concluidas', 'Concluídas', ICONS.check],
+                ['todas', 'Todas', ICONS.list]]
+                .map(([value, label, icon]) => (
+                  <button key={value} type="button" title={label}
+                    aria-label={`Status: ${label}`}
+                    aria-pressed={statusFilter === value}
+                    className={statusFilter === value ? 'icon-btn status-filter-btn active' : 'icon-btn status-filter-btn'}
+                    onClick={() => setStatusFilter(value)}>
+                    <Icon d={icon} />
+                  </button>
                 ))}
             </div>
           </div>
