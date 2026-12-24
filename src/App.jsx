@@ -5,21 +5,25 @@ import { interpretText, normalizeText, suggestedDate } from './lib/interpret.js'
 const PALETTE = ['#2563eb', '#059669', '#d97706', '#db2777', '#7c3aed',
   '#0891b2', '#dc2626', '#65a30d', '#9333ea', '#0d9488'];
 
+// Cor forte só para prioridade/alerta: crítica vermelha forte,
+// média âmbar suave, baixa neutra.
 const PRIORITIES = {
-  critica: { label: 'Crítica', color: '#dc2626', bg: '#fee2e2', rank: 0 },
-  media: { label: 'Média', color: '#b45309', bg: '#fef3c7', rank: 1 },
-  baixa: { label: 'Baixa', color: '#0369a1', bg: '#e0f2fe', rank: 2 },
+  critica: { label: 'Crítica', color: '#b91c1c', bg: '#fee2e2', border: '#fca5a5', rank: 0 },
+  media: { label: 'Média', color: '#92400e', bg: '#fef3c7', border: '#fcd34d', rank: 1 },
+  baixa: { label: 'Baixa', color: '#475569', bg: '#f1f5f9', border: '#94a3b8', rank: 2 },
 };
 
 // Prioridade em um toque no cartão em aberto:
 // baixa → média → crítica → baixa.
 const PRIORITY_CYCLE = { baixa: 'media', media: 'critica', critica: 'baixa' };
 
+// Status neutro no cartão (borda fina + texto escuro): a cor forte
+// fica reservada para prioridade e alerta.
 const STATUSES = {
-  pendente: { label: 'Pendente', color: '#7c3aed', bg: '#ede9fe' },
-  futuro: { label: 'Futuro', color: '#0369a1', bg: '#e0f2fe' },
-  em_andamento: { label: 'Em andamento', color: '#b45309', bg: '#fef3c7' },
-  concluida: { label: 'Concluída', color: '#047857', bg: '#d1fae5' },
+  pendente: { label: 'Pendente', color: '#334155', bg: '#ffffff', border: '#94a3b8' },
+  futuro: { label: 'Futuro', color: '#334155', bg: '#ffffff', border: '#94a3b8' },
+  em_andamento: { label: 'Em andamento', color: '#334155', bg: '#ffffff', border: '#94a3b8' },
+  concluida: { label: 'Concluída', color: '#334155', bg: '#ffffff', border: '#94a3b8' },
 };
 
 const emptyDraft = () => ({
@@ -897,8 +901,7 @@ export default function App() {
             <button key={c.id} type="button"
               title={`Assunto: ${c.name}`} aria-label={`Assunto: ${c.name}`}
               aria-pressed={normalizeText(draft.categoryName) === normalizeText(c.name)}
-              className={normalizeText(draft.categoryName) === normalizeText(c.name) ? 'chip-btn active' : 'chip-btn'}
-              style={{ borderColor: categoryColor(c, categories) }}
+              className={normalizeText(draft.categoryName) === normalizeText(c.name) ? 'chip-btn subject-chip active' : 'chip-btn subject-chip'}
               onClick={() => { updateDraft({ categoryName: c.name }); setShowNewSubject(false); }}>
               <span className="dot" style={{ background: categoryColor(c, categories) }} />
               {c.name}
@@ -1033,37 +1036,50 @@ export default function App() {
   <article key={idea.id}
     className={`idea-card${done ? ' done' : ''}${alertDue(idea) ? ' alert-due' : ''}`}
     style={{ borderLeftColor: color }}>
-    <div className="card-actions">
-      <button title={done ? 'Reabrir' : 'Concluir'}
-        aria-label={`${done ? 'Reabrir' : 'Concluir'} ideia: ${idea.description}`}
-        className="mini-btn conclude" onClick={() => toggleComplete(idea)}>
-        <Icon d={done ? ICONS.reopen : ICONS.check} />
-      </button>
-      <button title="Editar" aria-label={`Editar ideia: ${idea.description}`} className="mini-btn"
-        onClick={() => startEdit(idea)}>
-        <Icon d={ICONS.pencil} />
-      </button>
-      <button title="Apagar" aria-label={`Apagar ideia: ${idea.description}`} className="mini-btn"
-        onClick={() => handleDelete(idea)}>
-        <Icon d={ICONS.trash} />
-      </button>
-    </div>
+    {/* Só Concluir à esquerda, círculo estilo checklist (44×44):
+        vazado e neutro em item aberto, verde só no concluído. */}
+    <button title={done ? 'Reabrir' : 'Concluir'}
+      aria-label={`${done ? 'Reabrir' : 'Concluir'} ideia: ${idea.description}`}
+      className={done ? 'conclude-btn done' : 'conclude-btn'}
+      onClick={() => toggleComplete(idea)}>
+      <span className="conclude-circle">
+        {done && <Icon d={ICONS.check} size={15} />}
+      </span>
+    </button>
     <div className="card-body">
-      <p className="description">{idea.description}</p>
+      <div className="card-head">
+        <p className="description">{idea.description}</p>
+        {/* Editar/Excluir separados do Concluir, no canto superior
+            direito, 44×44 cada; Excluir cinza visível, vermelho
+            no toque/foco (iPhone não tem hover). */}
+        <div className="card-top-actions">
+          <button title="Editar" aria-label={`Editar ideia: ${idea.description}`} className="mini-btn"
+            onClick={() => startEdit(idea)}>
+            <Icon d={ICONS.pencil} size={17} />
+          </button>
+          <button title="Apagar" aria-label={`Apagar ideia: ${idea.description}`} className="mini-btn danger"
+            onClick={() => handleDelete(idea)}>
+            <Icon d={ICONS.trash} size={17} />
+          </button>
+        </div>
+      </div>
       <div className="meta">
-        <span className="tag" style={{ background: `${color}22`, color }}>
+        <span className="tag tag-neutral">
+          <span className="dot" style={{ background: color }} />
           {cat?.name || 'Sem assunto'}
         </span>
         {done ? (
           <span className="tag" style={{
             background: PRIORITIES[idea.priority].bg,
             color: PRIORITIES[idea.priority].color,
+            border: `1px solid ${PRIORITIES[idea.priority].border}`,
           }}>{PRIORITIES[idea.priority].label}</span>
         ) : (
           <button type="button" className="tag priority-btn"
             style={{
               background: PRIORITIES[idea.priority].bg,
               color: PRIORITIES[idea.priority].color,
+              border: `1px solid ${PRIORITIES[idea.priority].border}`,
             }}
             disabled={priorityUpdating.has(idea.id)}
             title={`Prioridade ${PRIORITIES[idea.priority].label} — tocar para ${PRIORITIES[nextPriority].label}`}
@@ -1072,10 +1088,7 @@ export default function App() {
             {PRIORITIES[idea.priority].label}
           </button>
         )}
-        <span className="tag" style={{
-          background: STATUSES[idea.status].bg,
-          color: STATUSES[idea.status].color,
-        }}>{STATUSES[idea.status].label}</span>
+        <span className="tag tag-neutral">{STATUSES[idea.status].label}</span>
         {idea.due_date && (
           <span className="meta-text">
             {fmtDate(idea.due_date)}
@@ -1149,9 +1162,17 @@ export default function App() {
         <h1>Agenda de Ideias</h1>
         <div className="counters">
           <span><strong>{counters.open}</strong> em aberto</span>
-          <span><strong>{counters.critical}</strong> críticas</span>
-          <span><strong>{counters.next7}</strong> em 7 dias</span>
-          <span><strong>{counters.done}</strong> concluídas</span>
+          {counters.critical > 0 && (
+            <span className="counter-critical">
+              <strong>{counters.critical}</strong> críticas
+            </span>
+          )}
+          {counters.next7 > 0 && (
+            <span><strong>{counters.next7}</strong> em 7 dias</span>
+          )}
+          <span className="counter-muted">
+            <strong>{counters.done}</strong> concluídas
+          </span>
           {counters.dueSoon > 0 && (
             <button type="button"
               className={dueSoonOnly ? 'due-soon-badge active' : 'due-soon-badge'}
@@ -1168,20 +1189,12 @@ export default function App() {
               title="Copiar resumo dos itens em aberto"
               aria-label="Copiar resumo dos itens em aberto"
               onClick={copyOpenSummary}>
-              <Icon d={ICONS.copy} size={13} /> copiar resumo
+              <Icon d={ICONS.copy} size={15} /> Copiar resumo
             </button>
           )}
           <button className="logout" onClick={() => supabase.auth.signOut()}>Sair</button>
         </div>
       </header>
-
-      {!formOpen && (
-        <div className="new-row">
-          <button className="secondary new-btn" onClick={openNew}>
-            <Icon d={ICONS.plus} size={13} /> Nova ideia
-          </button>
-        </div>
-      )}
 
       {formOpen && (
         <section className="panel">
@@ -1271,8 +1284,8 @@ export default function App() {
       <section className="toolbar">
         <div className="search-row">
           <input className="search" type="search" placeholder="Buscar ideia, assunto, pessoa..."
+            aria-label="Buscar ideia, assunto ou pessoa"
             value={search} onChange={(e) => setSearch(e.target.value)} />
-          <span className="count">{visibleIdeas.length} ideia(s)</span>
         </div>
         <div className="controls-row">
           <div className="control-group">
@@ -1280,43 +1293,50 @@ export default function App() {
             <div className="btn-row">
               {[['aberto', 'Em aberto'], ['concluidas', 'Concluídas'], ['todas', 'Todas']]
                 .map(([value, label]) => (
-                  <button key={value}
-                    className={statusFilter === value ? 'chip-btn active' : 'chip-btn'}
+                  <button key={value} aria-pressed={statusFilter === value}
+                    className={statusFilter === value ? 'chip-btn filter-chip active' : 'chip-btn filter-chip'}
                     onClick={() => setStatusFilter(value)}>{label}</button>
                 ))}
             </div>
           </div>
           <div className="control-group right">
-            <span className="control-label">Ordem</span>
-            <div className="btn-row">
-              {[['prioridade', ICONS.flag, 'Prioridade'], ['assunto', ICONS.folder, 'Assunto'],
-                ['data', ICONS.calendar, 'Data'], ['status', ICONS.list, 'Status']]
-                .map(([value, icon, label]) => (
-                  <button key={value} title={label} aria-label={`Ordenar por ${label}`}
-                    className={groupBy === value ? 'icon-btn active' : 'icon-btn'}
-                    onClick={() => setGroupBy(value)}>
-                    <Icon d={icon} />
-                  </button>
-                ))}
-            </div>
+            <label className="control-label" htmlFor="ordem-lista">Ordem</label>
+            <select id="ordem-lista" className="order-select" value={groupBy}
+              aria-label="Ordenar e agrupar a lista"
+              onChange={(e) => setGroupBy(e.target.value)}>
+              <option value="prioridade">Ordem: Prioridade</option>
+              <option value="assunto">Ordem: Assunto</option>
+              <option value="data">Ordem: Data</option>
+              <option value="status">Ordem: Status</option>
+            </select>
           </div>
         </div>
         <div className="subjects-row">
           <span className="control-label">Assunto</span>
-          <button className={categoryFilter === null ? 'chip-btn active' : 'chip-btn'}
+          <button aria-pressed={categoryFilter === null}
+            className={categoryFilter === null ? 'chip-btn subject-chip active' : 'chip-btn subject-chip'}
             onClick={() => setCategoryFilter(null)}>Todos</button>
-          {categories.map((c) => (
-            <button key={c.id}
-              className={categoryFilter === c.id ? 'chip-btn active' : 'chip-btn'}
-              style={{ borderColor: categoryColor(c, categories) }}
-              onClick={() => setCategoryFilter(categoryFilter === c.id ? null : c.id)}>
-              <span className="dot" style={{ background: categoryColor(c, categories) }} />
-              {c.name}
-            </button>
-          ))}
+          {categories.map((c) => {
+            const openCount = ideas.filter(
+              (i) => i.category_id === c.id && i.status !== 'concluida',
+            ).length;
+            const selected = categoryFilter === c.id;
+            return (
+              <button key={c.id} aria-pressed={selected}
+                aria-label={`Filtrar assunto ${c.name}, ${openCount} em aberto`}
+                className={`chip-btn subject-chip${selected ? ' active' : ''}${openCount === 0 ? ' zero' : ''}`}
+                onClick={() => setCategoryFilter(selected ? null : c.id)}>
+                <span className="dot" style={{ background: categoryColor(c, categories) }} />
+                {c.name} ({openCount})
+              </button>
+            );
+          })}
         </div>
       </section>
 
+      <h2 className="list-title">
+        Ideias <span className="list-count">({visibleIdeas.length})</span>
+      </h2>
       {loading ? <p>Carregando ideias...</p> : sections.length === 0 ? (
         <p className="empty">Nenhuma ideia aqui ainda.</p>
       ) : sections.map((section) => (
@@ -1340,6 +1360,16 @@ export default function App() {
         </section>
       )}
       </>
+      )}
+
+      {!formOpen && (
+        <nav className="bottom-bar" aria-label="Ação principal">
+          <div className="bottom-bar-inner">
+            <button type="button" className="new-idea-btn" onClick={openNew}>
+              <Icon d={ICONS.plus} size={18} /> Nova ideia
+            </button>
+          </div>
+        </nav>
       )}
 
       {undo && (
