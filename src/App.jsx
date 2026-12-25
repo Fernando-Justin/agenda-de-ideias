@@ -227,8 +227,15 @@ export default function App() {
   const micBaseTextRef = useRef('');
   const micFinalTextRef = useRef('');
   const micLastTextRef = useRef('');
-  const micStopReasonRef = useRef(null); // 'manual' | 'silencio' | 'fatal'
+  const micStopReasonRef = useRef(null); // 'manual' | 'silencio' | 'fatal' | 'descartar'
   const reviewRef = useRef(null);
+  const micGenerationRef = useRef(0); // guarda de sessão: ignora eventos tardios
+  const micHeardRef = useRef(false); // houve fala nesta sessão?
+  const micInterimRef = useRef('');
+  const micRestartRef = useRef(0); // reinícios seguidos sem resultado
+  const micAudioStartedRef = useRef(false);
+  const micRestartTimerRef = useRef(null);
+  const [micNotice, setMicNotice] = useState('');
 
   useEffect(() => {
     if (!supabaseConfigured) { setAuthLoading(false); return; }
@@ -459,7 +466,7 @@ export default function App() {
     // texto já reconhecido (o estado pode estar um passo atrás).
     let override = typeof textOverride === 'string' ? textOverride : null;
     if (listeningRef.current) {
-      if (override === null) override = micLastTextRef.current;
+      if (override === null) override = spokenText();
       stopListening('manual');
     }
     const currentFreeText = override !== null ? override : freeText;
@@ -482,6 +489,11 @@ export default function App() {
       next = { ...result, people: result.people.join(', ') };
     } else {
       next = mergeReview(draft, result, sourceText);
+      // Ditando ao editar: o ditado substitui o descritivo (senão a
+      // edição por voz salvava a ideia antiga e o ditado sumia).
+      if (editingId && override !== null && result.description.trim()) {
+        next = { ...next, description: result.description };
+      }
     }
     setDraft(next);
     clearSaveFailure();
@@ -507,40 +519,78 @@ export default function App() {
   reviewRef.current = handleReview;
 
   // --- Microfone: reconhecimento de fala no campo de texto livre ---
+  // Robustez iOS (correção 25/12/2026): sessões curtas
+  // (continuous=false, o Safari encerra a cada pausa de qualquer
+  // forma), continuidade emulada pela aplicação com reinício
+  // limitado, relógio de silêncio de 6s só depois da primeira fala,
+  // guarda de geração contra resultados tardios e nenhum caminho
+  // que mate a gravação em silêncio sem salvar/avisar.
   function clearSilenceTimer() {
     if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
     silenceTimerRef.current = null;
   }
 
+  function clearRestartTimer() {
+    if (micRestartTimerRef.current) clearTimeout(micRestartTimerRef.current);
+    micRestartTimerRef.current = null;
+  }
+
+  function joinSpoken(a, b) {
+    const left = (a || '').trim();
+    const right = (b || '').trim();
+    if (!left) return right;
+    if (!right) return left;
+    if (right.includes(' ') && (left === right || left.endsWith(` ${right}`))) return left; // reentrega da última frase
+    return `${left} ${right}`;
+  }
+
+  function spokenText() {
+    return joinSpoken(micBaseTextRef.current,
+      joinSpoken(micFinalTextRef.current, micInterimRef.current));
+  }
+
+  // Encerra a sessão. 'descartar' usa abort() e invalida a geração,
+  // para nenhum resultado tardio gravar ideia descartada.
   function stopListening(reason) {
     micStopReasonRef.current = reason;
     clearSilenceTimer();
+    clearRestartTimer();
     listeningRef.current = false;
     setListening(false);
     const rec = recognitionRef.current;
     recognitionRef.current = null;
+    if (reason === 'descartar') micGenerationRef.current += 1;
     if (rec) {
-      try { rec.stop(); } catch { /* já parado */ }
+      try {
+        if (reason === 'descartar' && rec.abort) rec.abort();
+        else rec.stop();
+      } catch { /* já parado */ }
     }
   }
 
-  // 6s sem nenhuma fala: encerra a gravação e avança para a etapa de
-  // Revisão e Gravar. Campo vazio não grava nada: fica no cadastro
-  // com aviso discreto.
-  function handleSilenceTimeout() {
-    const text = micLastTextRef.current;
-    stopListening('silencio');
-    if (text.trim()) {
+  // Fim da gravação com destino decidido: com fala ouvida, revisa e
+  // grava; sem fala, avisa junto ao microfone e não grava nada.
+  function finishListening(reason) {
+    const text = spokenText();
+    const dictated = joinSpoken(micFinalTextRef.current, micInterimRef.current);
+    stopListening(reason);
+    if (dictated.trim() && text.trim()) {
+      setMicNotice('');
       reviewRef.current?.(text);
-    } else {
-      setNotice('Não ouvi nenhuma fala. Toque no microfone e dite a ideia, '
-        + 'começando pelo assunto.');
+    } else if (reason !== 'descartar') {
+      setMicNotice('Não ouvi nenhuma fala. Toque no microfone e dite a ideia, '
+        + 'começando pelo assunto — ou dite pelo microfone do teclado.');
     }
   }
 
-  function armSilenceTimer() {
+  function handleSilenceTimeout() {
+    if (!listeningRef.current) return;
+    finishListening('silencio');
+  }
+
+  function armSilenceTimer(ms = 6000) {
     clearSilenceTimer();
-    silenceTimerRef.current = setTimeout(handleSilenceTimeout, 6000);
+    silenceTimerRef.current = setTimeout(handleSilenceTimeout, ms);
   }
 
   function startListening() {
@@ -548,96 +598,185 @@ export default function App() {
     const SpeechRecognition = window.SpeechRecognition
       || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      setNotice('Este navegador não reconhece fala no app. '
-        + 'Dite pelo microfone do teclado.');
+      setMicNotice('Este navegador não reconhece fala no app. '
+        + 'Toque no campo e dite pelo microfone do teclado.');
       return;
     }
-    const rec = new SpeechRecognition();
-    rec.lang = 'pt-BR';
-    rec.interimResults = true;
-    rec.continuous = true;
-    rec.maxAlternatives = 1;
     micBaseTextRef.current = freeText.trim();
     micFinalTextRef.current = '';
+    micInterimRef.current = '';
     micLastTextRef.current = freeText;
     micStopReasonRef.current = null;
-    rec.onresult = (event) => {
-      let interim = '';
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        const transcript = event.results[i][0]?.transcript || '';
-        if (event.results[i].isFinal) micFinalTextRef.current += transcript;
-        else interim += transcript;
-      }
-      const spoken = `${micFinalTextRef.current} ${interim}`.trim();
-      if (!spoken) return;
-      const base = micBaseTextRef.current;
-      const full = base ? `${base} ${spoken}` : spoken;
-      micLastTextRef.current = full;
-      setFreeText(full);
-      clearSaveFailure();
-      setPastDateDraft(null);
-      // Fala detectada (parcial ou final) reinicia os 6s de silêncio.
-      armSilenceTimer();
-    };
-    rec.onerror = (event) => {
-      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-        stopListening('fatal');
-        setNotice('Microfone não autorizado. Libere o microfone nas '
-          + 'permissões ou dite pelo microfone do teclado.');
-      } else if (event.error === 'audio-capture') {
-        stopListening('fatal');
-        setNotice('Não encontrei um microfone. Dite pelo microfone do teclado.');
-      }
-      // 'no-speech'/'aborted'/'network': quem decide é o onend/temporizador.
-    };
-    rec.onend = () => {
-      // Alguns navegadores (Safari) encerram sozinhos a cada pausa:
-      // enquanto ele não parou e o silêncio não completou 6s, retoma
-      // para a regra dos 6s valer do mesmo jeito.
-      if (listeningRef.current && !micStopReasonRef.current
-        && recognitionRef.current === rec) {
-        try { rec.start(); return; } catch { /* cai no encerramento abaixo */ }
-      }
-      if (recognitionRef.current === rec) {
-        clearSilenceTimer();
-        listeningRef.current = false;
-        setListening(false);
-        recognitionRef.current = null;
-      }
-    };
-    recognitionRef.current = rec;
+    micHeardRef.current = false;
+    micRestartRef.current = 0;
+    micAudioStartedRef.current = false;
+    const generation = micGenerationRef.current + 1;
+    micGenerationRef.current = generation;
     listeningRef.current = true;
     setListening(true);
     setError('');
     setNotice('');
+    setMicNotice('');
+
+    const launch = () => {
+      if (!listeningRef.current || micGenerationRef.current !== generation) return;
+      const rec = new SpeechRecognition();
+      rec.lang = 'pt-BR';
+      rec.interimResults = true;
+      rec.continuous = false; // sessões curtas: confiável no iOS
+      rec.maxAlternatives = 1;
+      const alive = () => listeningRef.current
+        && micGenerationRef.current === generation
+        && recognitionRef.current === rec;
+      rec.onaudiostart = () => {
+        if (!alive() || micAudioStartedRef.current) return;
+        micAudioStartedRef.current = true;
+        // Mic aberto de verdade: janela generosa até a primeira fala
+        // (permissão e hesitação não consomem os 6s de silêncio).
+        if (!micHeardRef.current) armSilenceTimer(12000);
+      };
+      rec.onspeechstart = () => {
+        if (!alive() || micHeardRef.current) return;
+        micHeardRef.current = true;
+        armSilenceTimer(6000);
+      };
+      rec.onresult = (event) => {
+        if (!alive()) return; // resultado tardio de sessão encerrada
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const transcript = event.results[i][0]?.transcript || '';
+          if (event.results[i].isFinal) {
+            micFinalTextRef.current = joinSpoken(micFinalTextRef.current, transcript);
+          } else interim = joinSpoken(interim, transcript);
+        }
+        micInterimRef.current = interim;
+        const full = spokenText();
+        if (!joinSpoken(micFinalTextRef.current, interim).trim()) {
+          micLastTextRef.current = full;
+          setFreeText(full);
+          return;
+        }
+        micHeardRef.current = true;
+        micRestartRef.current = 0;
+        micLastTextRef.current = full;
+        setFreeText(full);
+        clearSaveFailure();
+        setPastDateDraft(null);
+        armSilenceTimer(6000); // fala detectada reinicia os 6s
+      };
+      rec.onerror = (event) => {
+        if (!alive()) return;
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+          const text = spokenText();
+          const dictated = joinSpoken(micFinalTextRef.current, micInterimRef.current);
+          stopListening('fatal');
+          if (dictated.trim() && text.trim()) {
+            reviewRef.current?.(text);
+          } else {
+            setMicNotice('Microfone não autorizado. Libere o microfone nas '
+              + 'permissões do Safari, confira Siri e Ditado ativados, ou dite '
+              + 'pelo microfone do teclado.');
+          }
+        } else if (event.error === 'audio-capture') {
+          const text = spokenText();
+          const dictated = joinSpoken(micFinalTextRef.current, micInterimRef.current);
+          stopListening('fatal');
+          if (dictated.trim() && text.trim()) {
+            reviewRef.current?.(text);
+          } else {
+            setMicNotice('Não consegui abrir o microfone. Feche e reabra o app '
+              + 'ou dite pelo microfone do teclado.');
+          }
+        }
+        // 'no-speech'/'aborted'/'network': quem decide é o onend, com
+        // reinício limitado e destino garantido para o texto.
+      };
+      rec.onend = () => {
+        if (micGenerationRef.current !== generation
+          || recognitionRef.current !== rec) return;
+        // Consolida o interim pendente: no iOS o final pode nunca vir.
+        if (micInterimRef.current.trim()) {
+          micFinalTextRef.current = joinSpoken(
+            micFinalTextRef.current, micInterimRef.current);
+          micInterimRef.current = '';
+          micLastTextRef.current = spokenText();
+          setFreeText(micLastTextRef.current);
+        }
+        if (!listeningRef.current || micStopReasonRef.current) return;
+        // Safari encerrou sozinho (pausa): retoma a sessão enquanto
+        // ele quer gravar, com atraso e teto de tentativas sem fala.
+        micRestartRef.current += 1;
+        if (micRestartRef.current > 4) {
+          finishListening('fatal');
+          return;
+        }
+        clearRestartTimer();
+        micRestartTimerRef.current = setTimeout(() => {
+          if (!listeningRef.current || micGenerationRef.current !== generation) return;
+          try {
+            launch();
+          } catch {
+            // Reinício recusado: nunca morrer em silêncio — com texto,
+            // revisa e grava; sem texto, avisa junto ao microfone.
+            finishListening('fatal');
+          }
+        }, 350);
+      };
+      recognitionRef.current = rec;
+      rec.start(); // síncrono no toque na primeira sessão
+    };
+
     try {
-      rec.start();
+      launch();
     } catch {
       stopListening('fatal');
-      setNotice('Não consegui iniciar o microfone. '
-        + 'Dite pelo microfone do teclado.');
+      setMicNotice('Não consegui iniciar o microfone. Toque no campo e '
+        + 'dite pelo microfone do teclado.');
       return;
     }
-    armSilenceTimer();
-    freeTextRef.current?.focus({ preventScroll: true });
+    // Janela inicial generosa: prompt de permissão e inicialização
+    // não podem consumir os 6s de silêncio.
+    armSilenceTimer(15000);
+    // Sem foco durante a captura: teclado aberto disputa a sessão
+    // de áudio no iOS. Baixa o teclado enquanto ouve.
+    freeTextRef.current?.blur();
   }
 
   function toggleListening() {
-    if (listeningRef.current) stopListening('manual');
+    // Parada manual com fala: revisa e grava, igual ao silêncio.
+    if (listeningRef.current) finishListening('manual');
     else startListening();
   }
 
-  // Fechar/desmontar com o microfone aberto: encerra sem avançar.
+  // Trocar de aba ouvindo: encerra decidindo o destino do ditado.
+  function switchTab(next) {
+    if (listeningRef.current) finishListening('manual');
+    setTab(next);
+  }
+
+  // Fechar/desmontar com o microfone aberto: descarta sem gravar.
   useEffect(() => () => {
     clearSilenceTimer();
+    clearRestartTimer();
+    micGenerationRef.current += 1;
     const rec = recognitionRef.current;
     recognitionRef.current = null;
     listeningRef.current = false;
-    if (rec) { try { rec.stop(); } catch { /* já parado */ } }
+    if (rec) { try { rec.abort ? rec.abort() : rec.stop(); } catch { /* já parado */ } }
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden && listeningRef.current) finishListening('manual');
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function openNew() {
-    if (listeningRef.current) stopListening('manual');
+    if (listeningRef.current) stopListening('descartar');
+    setMicNotice('');
     setEditingId(null);
     setTab('texto');
     setFreeText('');
@@ -652,7 +791,8 @@ export default function App() {
   }
 
   function closeForm() {
-    if (listeningRef.current) stopListening('manual');
+    if (listeningRef.current) stopListening('descartar');
+    setMicNotice('');
     setFormOpen(false);
     setEditingId(null);
     setFreeText('');
@@ -689,14 +829,14 @@ export default function App() {
     if (savingRef.current) return;
     // "Tentar de novo": repete exatamente a tentativa que falhou,
     // sem reinterpretar o texto nem reperguntar a data passada.
+    // Salvar com o microfone aberto: encerra e grava o já reconhecido.
+    if (listeningRef.current) {
+      await handleReview(spokenText());
+      return;
+    }
     if (saveFailed && lastSaveAttemptRef.current) {
       const attempt = lastSaveAttemptRef.current;
       await handleSave(attempt.draft, attempt.opts);
-      return;
-    }
-    // Salvar com o microfone aberto: encerra e grava o já reconhecido.
-    if (listeningRef.current) {
-      await handleReview(micLastTextRef.current);
       return;
     }
     if (tab === 'texto' && !editingId && freeText.trim() && !fieldsEdited) {
@@ -1420,13 +1560,13 @@ export default function App() {
               <button type="button" className={tab === 'texto' ? 'tab active' : 'tab'}
                 title="Falar / escrever" aria-label="Falar / escrever"
                 aria-pressed={tab === 'texto'}
-                onClick={() => setTab('texto')}>
+                onClick={() => switchTab('texto')}>
                 <Icon d={ICONS.mic} size={15} /><Icon d={ICONS.pencil} size={15} />
               </button>
               <button type="button" className={tab === 'formulario' ? 'tab active' : 'tab'}
                 title="Formulário" aria-label="Formulário"
                 aria-pressed={tab === 'formulario'}
-                onClick={() => setTab('formulario')}>
+                onClick={() => switchTab('formulario')}>
                 <Icon d={ICONS.list} size={16} />
               </button>
             </div>
@@ -1475,7 +1615,7 @@ export default function App() {
                 <span className="mic-bg" aria-hidden="true">
                   <Icon d={ICONS.mic} size={110} />
                 </span>
-                <textarea ref={freeTextRef} className="free-text" rows={6} value={freeText}
+                <textarea ref={freeTextRef} className="free-text" rows={6} value={freeText} readOnly={listening}
                   aria-label="Dite ou escreva a ideia, começando pelo assunto"
                   placeholder="Assunto · dite ou escreva a ideia"
                   onChange={(e) => {
@@ -1498,8 +1638,14 @@ export default function App() {
               <p className="mic-status" role="status" aria-live="polite">
                 {listening
                   ? 'Ouvindo… dite a ideia. Ao parar de falar, reviso e gravo.'
-                  : ''}
+                  : micNotice}
               </p>
+              {!listening && micNotice && (
+                <button type="button" className="link mic-fallback"
+                  onClick={() => freeTextRef.current?.focus()}>
+                  Ditar pelo microfone do teclado
+                </button>
+              )}
             </>
           )}
           {draftFields}
