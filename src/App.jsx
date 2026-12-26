@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { supabase, supabaseConfigured } from './supabaseClient.js';
 import { interpretText, normalizeText, suggestedDate } from './lib/interpret.js';
+import {
+  createVoiceTriggerWatcher, detectTrailingTrigger,
+} from './lib/voiceTrigger.js';
 
 const PALETTE = ['#2563eb', '#059669', '#d97706', '#db2777', '#7c3aed',
   '#0891b2', '#dc2626', '#65a30d', '#9333ea', '#0d9488'];
@@ -136,7 +139,6 @@ const ICONS = {
   plus: 'M12 5v14M5 12h14',
   x: 'M18 6 6 18M6 6l12 12',
   mic: 'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3ZM19 10v2a7 7 0 0 1-14 0v-2M12 19v3',
-  copy: 'M9 9h11v11H9zM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1',
   chevronDown: 'm6 9 6 6 6-6',
 };
 
@@ -199,8 +201,6 @@ export default function App() {
   const subjectInputRef = useRef(null);
   const freeTextRef = useRef(null);
   const descriptionRef = useRef(null);
-  const [copied, setCopied] = useState(false);
-  const copiedTimer = useRef(null);
   const [editingId, setEditingId] = useState(null);
   // Aviso curto com Desfazer após concluir ou apagar pelo ícone.
   const [undo, setUndo] = useState(null);
@@ -227,7 +227,7 @@ export default function App() {
   const micBaseTextRef = useRef('');
   const micFinalTextRef = useRef('');
   const micLastTextRef = useRef('');
-  const micStopReasonRef = useRef(null); // 'manual' | 'silencio' | 'fatal' | 'descartar'
+  const micStopReasonRef = useRef(null); // 'manual' | 'silencio' | 'gatilho' | 'fatal' | 'descartar'
   const reviewRef = useRef(null);
   const micGenerationRef = useRef(0); // guarda de sessão: ignora eventos tardios
   const micHeardRef = useRef(false); // houve fala nesta sessão?
@@ -236,6 +236,11 @@ export default function App() {
   const micAudioStartedRef = useRef(false);
   const micRestartTimerRef = useRef(null);
   const [micNotice, setMicNotice] = useState('');
+  // Palavras-gatilho ("pronto", "pode gravar"...): observador vive
+  // no app, não na sessão de reconhecimento, para a pausa de ~1,8s
+  // não morrer quando o Safari encerra a sessão curta.
+  const triggerWatcherRef = useRef(null);
+  const triggerConfirmRef = useRef(null);
 
   useEffect(() => {
     if (!supabaseConfigured) { setAuthLoading(false); return; }
@@ -279,10 +284,6 @@ export default function App() {
     // Só na abertura: trocar de aba à mão não rouba o foco de novo.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [formOpen]);
-
-  useEffect(() => () => {
-    if (copiedTimer.current) clearTimeout(copiedTimer.current);
-  }, []);
 
   useEffect(() => {
     if (session) loadData();
@@ -460,7 +461,7 @@ export default function App() {
   // gravam no escuro — caem na revisão com aviso para conferir e salvar;
   // data já passada espera a escolha dele; a trava anti-duplicado e o
   // "Tentar de novo" são os do handleSave.
-  async function handleReview(textOverride) {
+  async function handleReview(textOverride, opts = {}) {
     if (savingRef.current) return;
     // Revisar com o microfone aberto: encerra a gravação antes e usa o
     // texto já reconhecido (o estado pode estar um passo atrás).
@@ -510,6 +511,14 @@ export default function App() {
       setNotice('Confira o assunto e o descritivo e salve.');
       return;
     }
+    // Caminho da palavra-gatilho: revisão para confirmar/editar
+    // antes de gravar — NÃO grava direto. Marcar como revisado
+    // para o Salvar gravar os campos conferidos.
+    if (opts.reviewOnly) {
+      setFieldsEdited(true);
+      setNotice('Confira e salve.');
+      return;
+    }
     setFieldsEdited(false);
     setNotice('');
     await handleSave(next);
@@ -553,6 +562,7 @@ export default function App() {
   // para nenhum resultado tardio gravar ideia descartada.
   function stopListening(reason) {
     micStopReasonRef.current = reason;
+    triggerWatcherRef.current?.cancel();
     clearSilenceTimer();
     clearRestartTimer();
     listeningRef.current = false;
@@ -571,16 +581,62 @@ export default function App() {
   // Fim da gravação com destino decidido: com fala ouvida, revisa e
   // grava; sem fala, avisa junto ao microfone e não grava nada.
   function finishListening(reason) {
-    const text = spokenText();
+    const rawText = spokenText();
     const dictated = joinSpoken(micFinalTextRef.current, micInterimRef.current);
+    // Gatilho no fim nunca entra no texto salvo, mesmo na parada
+    // manual ou nos 6s de silêncio (a pausa de 1,8s costuma vir
+    // antes; isto é a rede de segurança).
+    const hit = detectTrailingTrigger(rawText);
+    const text = hit ? hit.textWithout : rawText;
     stopListening(reason);
     if (dictated.trim() && text.trim()) {
       setMicNotice('');
+      if (hit) setFreeText(text);
       reviewRef.current?.(text);
     } else if (reason !== 'descartar') {
-      setMicNotice('Não ouvi nenhuma fala. Toque no microfone e dite a ideia, '
-        + 'começando pelo assunto — ou dite pelo microfone do teclado.');
+      if (hit && dictated.trim()) setFreeText('');
+      setMicNotice(hit && dictated.trim()
+        ? 'Ouvi só o comando de finalizar. Dite a ideia e termine '
+          + 'com "pronto" para revisar.'
+        : 'Não ouvi nenhuma fala. Toque no microfone e dite a ideia, '
+          + 'começando pelo assunto — ou dite pelo microfone do teclado.');
     }
+  }
+
+  // Palavra-gatilho + pausa confirmada: encerra a gravação, tira o
+  // gatilho do texto e abre a REVISÃO para confirmar/editar antes
+  // de gravar (não grava direto, diferente dos 6s de silêncio).
+  // Só o gatilho, sem conteúdo: não grava ideia vazia.
+  function confirmVoiceTrigger(pending) {
+    if (!listeningRef.current) return; // resultado tardio: nada a fazer
+    const text = (pending?.textWithout || '').trim();
+    stopListening('gatilho');
+    if (!text) {
+      setFreeText('');
+      micBaseTextRef.current = '';
+      micFinalTextRef.current = '';
+      micInterimRef.current = '';
+      setMicNotice('Ouvi só o comando de finalizar. Dite a ideia e '
+        + 'termine com "pronto" para revisar.');
+      return;
+    }
+    micFinalTextRef.current = text;
+    micInterimRef.current = '';
+    micLastTextRef.current = text;
+    setFreeText(text);
+    setMicNotice('');
+    reviewRef.current?.(text, { reviewOnly: true });
+  }
+  triggerConfirmRef.current = confirmVoiceTrigger;
+
+  function voiceTriggerWatcher() {
+    if (!triggerWatcherRef.current) {
+      triggerWatcherRef.current = createVoiceTriggerWatcher({
+        delayMs: 1800,
+        onConfirm: (pending) => triggerConfirmRef.current?.(pending),
+      });
+    }
+    return triggerWatcherRef.current;
   }
 
   function handleSilenceTimeout() {
@@ -610,6 +666,7 @@ export default function App() {
     micHeardRef.current = false;
     micRestartRef.current = 0;
     micAudioStartedRef.current = false;
+    voiceTriggerWatcher().cancel();
     const generation = micGenerationRef.current + 1;
     micGenerationRef.current = generation;
     listeningRef.current = true;
@@ -662,12 +719,16 @@ export default function App() {
         setFreeText(full);
         clearSaveFailure();
         setPastDateDraft(null);
+        // Gatilho no fim arma o encerramento em ~1,8s de pausa;
+        // seguir falando cancela (ver voiceTrigger.js).
+        voiceTriggerWatcher().observe(full);
         armSilenceTimer(6000); // fala detectada reinicia os 6s
       };
       rec.onerror = (event) => {
         if (!alive()) return;
         if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-          const text = spokenText();
+          const hit = detectTrailingTrigger(spokenText());
+          const text = hit ? hit.textWithout : spokenText();
           const dictated = joinSpoken(micFinalTextRef.current, micInterimRef.current);
           stopListening('fatal');
           if (dictated.trim() && text.trim()) {
@@ -678,7 +739,8 @@ export default function App() {
               + 'pelo microfone do teclado.');
           }
         } else if (event.error === 'audio-capture') {
-          const text = spokenText();
+          const hit = detectTrailingTrigger(spokenText());
+          const text = hit ? hit.textWithout : spokenText();
           const dictated = joinSpoken(micFinalTextRef.current, micInterimRef.current);
           stopListening('fatal');
           if (dictated.trim() && text.trim()) {
@@ -703,6 +765,10 @@ export default function App() {
           setFreeText(micLastTextRef.current);
         }
         if (!listeningRef.current || micStopReasonRef.current) return;
+        // Gatilho dito e sessão encerrada sozinha (pausa natural do
+        // Safari): pausa confirmada, abre a revisão sem esperar.
+        voiceTriggerWatcher().observe(spokenText());
+        if (voiceTriggerWatcher().confirmNow()) return;
         // Safari encerrou sozinho (pausa): retoma a sessão enquanto
         // ele quer gravar, com atraso e teto de tentativas sem fala.
         micRestartRef.current += 1;
@@ -756,6 +822,7 @@ export default function App() {
 
   // Fechar/desmontar com o microfone aberto: descarta sem gravar.
   useEffect(() => () => {
+    triggerWatcherRef.current?.cancel();
     clearSilenceTimer();
     clearRestartTimer();
     micGenerationRef.current += 1;
@@ -1050,47 +1117,6 @@ export default function App() {
     } finally {
       priorityUpdatingRef.current.delete(idea.id);
       setPriorityUpdating(new Set(priorityUpdatingRef.current));
-    }
-  }
-
-  // Copiar resumo em aberto: lista curta pronta para colar no WhatsApp.
-  async function copyOpenSummary() {
-    const open = ideas.filter((i) => i.status !== 'concluida')
-      .sort((a, b) => {
-        const pa = PRIORITIES[a.priority].rank - PRIORITIES[b.priority].rank;
-        if (pa !== 0) return pa;
-        if (a.due_date && b.due_date) return a.due_date.localeCompare(b.due_date);
-        if (a.due_date) return -1;
-        if (b.due_date) return 1;
-        return b.created_at.localeCompare(a.created_at);
-      });
-    const lines = open.map((i) => {
-      const when = i.due_date ? fmtDate(i.due_date).slice(0, 5) : 'sem data';
-      const subject = catById[i.category_id]?.name || 'Sem assunto';
-      const desc = i.description.replace(/\s+/g, ' ').trim();
-      const short = desc.length > 80 ? `${desc.slice(0, 79)}…` : desc;
-      return `${when} · ${subject} · ${short}`;
-    });
-    const text = [`Em aberto (${open.length}):`, ...lines].join('\n');
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      }
-      setNotice('Resumo copiado.');
-      setCopied(true);
-      if (copiedTimer.current) clearTimeout(copiedTimer.current);
-      copiedTimer.current = setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setError('Não consegui copiar o resumo. Tente de novo.');
     }
   }
 
@@ -1538,14 +1564,6 @@ export default function App() {
               hoje/atrasadas: <strong>{counters.dueSoon}</strong>
             </button>
           )}
-          {counters.open > 0 && (
-            <button type="button" className="copy-btn"
-              title="Copiar resumo dos itens em aberto"
-              aria-label="Copiar resumo dos itens em aberto"
-              onClick={copyOpenSummary}>
-              <Icon d={copied ? ICONS.check : ICONS.copy} size={16} />
-            </button>
-          )}
         </div>
       </header>
 
@@ -1637,7 +1655,7 @@ export default function App() {
               </div>
               <p className="mic-status" role="status" aria-live="polite">
                 {listening
-                  ? 'Ouvindo… dite a ideia. Ao parar de falar, reviso e gravo.'
+                  ? 'Ouvindo… dite a ideia e diga "pronto" para revisar.'
                   : micNotice}
               </p>
               {!listening && micNotice && (
