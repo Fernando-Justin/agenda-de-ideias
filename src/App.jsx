@@ -8,12 +8,16 @@ import {
 const PALETTE = ['#2563eb', '#059669', '#d97706', '#db2777', '#7c3aed',
   '#0891b2', '#dc2626', '#65a30d', '#9333ea', '#0d9488'];
 
-// Cor forte só para prioridade/alerta: crítica vermelha forte,
-// média âmbar suave, baixa neutra.
+// Cor forte só para prioridade/alerta. Ícone de barras de
+// intensidade (especialista UX, 28/12/2026): crítica 3 barras
+// cheias, média 2, baixa 1 — grau legível por contagem + cor,
+// mesmo sem seleção e sem depender só de cor. iconColor vale no
+// selecionado (pílula branca) e iconColorIdle no não selecionado
+// (sobre o trilho #E9E9EB), sempre colorido.
 const PRIORITIES = {
-  critica: { label: 'Crítica', color: '#b91c1c', bg: '#fee2e2', border: '#fca5a5', rank: 0 },
-  media: { label: 'Média', color: '#92400e', bg: '#fef3c7', border: '#fcd34d', rank: 1 },
-  baixa: { label: 'Baixa', color: '#475569', bg: '#f1f5f9', border: '#94a3b8', rank: 2 },
+  critica: { label: 'Crítica', color: '#b91c1c', bg: '#fee2e2', border: '#fca5a5', rank: 0, bars: 3, iconColor: '#B91C1C', iconColorIdle: '#C2413B' },
+  media: { label: 'Média', color: '#92400e', bg: '#fef3c7', border: '#fcd34d', rank: 1, bars: 2, iconColor: '#92400E', iconColorIdle: '#B45309' },
+  baixa: { label: 'Baixa', color: '#475569', bg: '#f1f5f9', border: '#94a3b8', rank: 2, bars: 1, iconColor: '#475569', iconColorIdle: '#64748B' },
 };
 
 // Prioridade em um toque no cartão em aberto:
@@ -128,7 +132,6 @@ const ICONS = {
   reopen: 'M3 12a9 9 0 1 0 3-6.7L3 8',
   pencil: 'M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z',
   trash: 'M3 6h18M8 6V4h8v2m1 0-1 14H8L7 6m5 5v6',
-  flag: 'M4 21V4h13l-2.5 4L17 12H4',
   folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z',
   calendar: 'M5 5h14v16H5zM5 10h14M8 3v4M16 3v4',
   list: 'M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01',
@@ -156,6 +159,22 @@ function lastCompletionLabel(completedAt) {
   if (diff < 30) return `última há ${diff} dias`;
   return `última em ${fmtDate(completedAt)}`;
 }
+
+// Barras ascendentes de intensidade: cheias em opacidade 1, as
+// restantes "fantasma" (0,28) mantendo a silhueta da escala.
+const PRIORITY_BARS = [
+  { x: 3, y: 15, width: 4, height: 5 },
+  { x: 10, y: 10.5, width: 4, height: 9.5 },
+  { x: 17, y: 6, width: 4, height: 14 },
+];
+const PriorityIcon = ({ bars, size = 20 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor"
+    aria-hidden="true">
+    {PRIORITY_BARS.map((bar, i) => (
+      <rect key={bar.x} {...bar} rx="1" opacity={i < bars ? 1 : 0.28} />
+    ))}
+  </svg>
+);
 
 const STATUS_ICONS = {
   pendente: ICONS.clock,
@@ -205,6 +224,11 @@ export default function App() {
   // Aviso curto com Desfazer após concluir ou apagar pelo ícone.
   const [undo, setUndo] = useState(null);
   const undoTimer = useRef(null);
+  // Apagar em action sheet iOS: confirmação antes de apagar,
+  // mantendo o Desfazer depois como rede de segurança.
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const deleteCancelRef = useRef(null);
+  const deleteTriggerRef = useRef(null);
   const [saving, setSaving] = useState(false);
   // Trava contra salvar duplicado: a trava síncrona (ref) barra o
   // segundo toque antes mesmo de o botão desabilitar na tela; se a
@@ -1029,7 +1053,8 @@ export default function App() {
   // Desfazer fica poucos segundos; uma ação nova substitui o aviso.
   function showUndo(state) {
     if (undoTimer.current) clearTimeout(undoTimer.current);
-    setUndo(state);
+    // shownAt reinicia a barrinha dos ~7s a cada aviso novo.
+    setUndo({ ...state, shownAt: Date.now() });
     setNotice('');
     undoTimer.current = setTimeout(() => setUndo(null), 7000);
   }
@@ -1212,10 +1237,34 @@ export default function App() {
   async function handleDelete(idea) {
     const { error: err } = await supabase.from('ideas').delete().eq('id', idea.id);
     if (err) { setError(err.message); return; }
-    // Apagar pelo ícone apaga direto, com Desfazer por alguns segundos.
+    // Confirmado na action sheet; Desfazer por ~7s continua valendo.
     showUndo({ kind: 'apagada', idea });
     await loadData();
   }
+
+  function openDeleteSheet(idea, trigger) {
+    deleteTriggerRef.current = trigger || null;
+    setDeleteTarget(idea);
+  }
+  function closeDeleteSheet() {
+    setDeleteTarget(null);
+    // Devolve o foco ao botão Excluir que abriu a folha.
+    if (deleteTriggerRef.current) deleteTriggerRef.current.focus();
+  }
+  async function confirmDelete() {
+    const idea = deleteTarget;
+    setDeleteTarget(null);
+    if (idea) await handleDelete(idea);
+  }
+  // Action sheet: foco inicial seguro em Cancelar e Esc fecha.
+  useEffect(() => {
+    if (!deleteTarget) return undefined;
+    if (deleteCancelRef.current) deleteCancelRef.current.focus();
+    const onKey = (e) => { if (e.key === 'Escape') closeDeleteSheet(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deleteTarget]);
 
   const headerDate = new Date().toLocaleDateString('pt-BR', {
     weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
@@ -1348,11 +1397,11 @@ export default function App() {
                 aria-label={`Prioridade: ${meta.label}`}
                 aria-pressed={draft.priority === value}
                 className={draft.priority === value ? 'icon-btn choice-btn active' : 'icon-btn choice-btn'}
-                style={draft.priority === value
-                  ? { color: meta.color }
-                  : undefined}
+                style={{ color: draft.priority === value
+                  ? meta.iconColor
+                  : meta.iconColorIdle }}
                 onClick={() => updateDraft({ priority: value })}>
-                <Icon d={ICONS.flag} />
+                <PriorityIcon bars={meta.bars} size={20} />
               </button>
             ))}
           </div>
@@ -1434,7 +1483,7 @@ export default function App() {
             <Icon d={ICONS.pencil} size={17} />
           </button>
           <button title="Apagar" aria-label={`Apagar ideia: ${idea.description}`} className="mini-btn danger"
-            onClick={() => handleDelete(idea)}>
+            onClick={(e) => openDeleteSheet(idea, e.currentTarget)}>
             <Icon d={ICONS.trash} size={17} />
           </button>
         </div>
@@ -1449,7 +1498,10 @@ export default function App() {
             background: PRIORITIES[idea.priority].bg,
             color: PRIORITIES[idea.priority].color,
             border: `1px solid ${PRIORITIES[idea.priority].border}`,
-          }}>{PRIORITIES[idea.priority].label}</span>
+          }}>
+            <PriorityIcon bars={PRIORITIES[idea.priority].bars} size={12} />
+            {PRIORITIES[idea.priority].label}
+          </span>
         ) : (
           <button type="button" className="tag priority-btn"
             style={{
@@ -1461,6 +1513,7 @@ export default function App() {
             title={`Prioridade ${PRIORITIES[idea.priority].label} — tocar para ${PRIORITIES[nextPriority].label}`}
             aria-label={`Mudar prioridade de ${PRIORITIES[idea.priority].label} para ${PRIORITIES[nextPriority].label}: ${idea.description}`}
             onClick={() => cyclePriority(idea)}>
+            <PriorityIcon bars={PRIORITIES[idea.priority].bars} size={12} />
             {PRIORITIES[idea.priority].label}
           </button>
         )}
@@ -1773,6 +1826,34 @@ export default function App() {
         </nav>
       )}
 
+      {deleteTarget && (
+        <div className="sheet-overlay" onClick={closeDeleteSheet}>
+          <div className="action-sheet" role="alertdialog" aria-modal="true"
+            aria-label="Confirmar exclusão da ideia"
+            aria-describedby="delete-sheet-title"
+            onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-card">
+              <p className="sheet-title" id="delete-sheet-title">
+                Apagar ideia de {catById[deleteTarget.category_id]?.name || 'Sem assunto'}?
+              </p>
+              <p className="sheet-desc">
+                {deleteTarget.description.length > 90
+                  ? `${deleteTarget.description.slice(0, 90)}…`
+                  : deleteTarget.description}
+              </p>
+              <button type="button" className="sheet-btn destructive"
+                onClick={confirmDelete}>
+                Apagar
+              </button>
+            </div>
+            <button type="button" className="sheet-btn sheet-cancel"
+              ref={deleteCancelRef} onClick={closeDeleteSheet}>
+              Cancelar
+            </button>
+          </div>
+        </div>
+      )}
+
       {undo && (
         <div className="undo-toast" role="status">
           <p className="undo-text">
@@ -1791,6 +1872,7 @@ export default function App() {
             aria-label="Fechar aviso" onClick={dismissUndo}>
             <Icon d={ICONS.x} size={14} />
           </button>
+          <span key={undo.shownAt} className="undo-progress" aria-hidden="true" />
         </div>
       )}
     </div>
