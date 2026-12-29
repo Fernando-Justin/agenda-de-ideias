@@ -163,7 +163,7 @@ body {
 .date-chip { min-height: 44px; }
 .date-chip:focus-visible { outline: 2px solid #4f46e5; outline-offset: 1px; }
 .icon-group { display: grid; gap: 4px; }
-.choice-btn { width: 40px; height: 40px; }
+.choice-btn { width: 44px; height: 44px; }
 .choice-btn:disabled { opacity: .45; cursor: default; }
 .alert-row { align-items: center; }
 .days { width: 48px; height: 44px; }
@@ -224,13 +224,27 @@ body {
 .subject-chip.zero.active { color: #3730a3; border-style: solid; }
 .icon-btn {
   border: 1px solid #94a3b8; background: #fff; border-radius: 10px;
-  width: 40px; height: 40px; display: grid; place-items: center;
+  width: 44px; height: 44px; display: grid; place-items: center;
   cursor: pointer; color: #64748b;
 }
 .icon-btn.active { background: #e0e7ff; color: #3730a3; border-color: #4f46e5; }
 .icon-btn:focus-visible { outline: 2px solid #4f46e5; outline-offset: 1px; }
-/* Filtro de Status só com ícones redondos menores (40×40). */
-.status-filter-btn { border-radius: 999px; }
+/* Trilho segmentado padrão UISegmentedControl: fundo cinza de
+   sistema, selecionado em branco com sombra discreta; desenho do
+   ícone continua pequeno, área tocável de 44×44pt. */
+.segmented {
+  display: inline-flex; gap: 2px; padding: 2px;
+  background: #E9E9EB; border-radius: 12px;
+}
+.segmented .icon-btn {
+  border: 0; background: transparent; border-radius: 10px;
+  width: 44px; height: 44px;
+}
+.segmented .icon-btn.active {
+  background: #fff; color: #3730a3;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+}
+.segmented .icon-btn:disabled { opacity: .45; cursor: default; }
 .subjects-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dot { width: 10px; height: 10px; flex-shrink: 0; border-radius: 50%; display: inline-block; }
 
@@ -296,13 +310,14 @@ body {
   font-size: 12px; font-weight: 700; border-radius: 999px; padding: 4px 8px;
   display: inline-flex; align-items: center; gap: 4px;
 }
-/* Assunto e Status neutros: borda fina + texto escuro. */
-.tag-neutral { background: #fff; color: #334155; border: 1px solid #94a3b8; }
+/* Assunto e Status suaves: fundo systemGray6 sem borda, texto
+   secundário com contraste; cor forte só prioridade/alerta/atraso. */
+.tag-neutral { background: #F2F2F7; color: #475569; border: 0; }
 .meta-text { font-size: 13px; color: #475569; display: inline-flex; gap: 4px; align-items: center; }
 /* Pessoas citadas no cartão: chip discreto "com Nome" / "com Nome +1". */
 .people-chip {
   font-size: 12px; font-weight: 600; color: #475569;
-  background: #f1f5f9; border: 1px solid #94a3b8;
+  background: #F2F2F7; border: 0;
   border-radius: 999px; padding: 4px 8px;
 }
 /* Selo de prioridade tocável (só cartão em aberto): visual de selo,
@@ -324,7 +339,7 @@ body {
 /* Prazo relativo discreto ao lado da data, nos itens em aberto. */
 .relative-due {
   font-size: 12px; font-weight: 700; color: #475569;
-  background: #f1f5f9; border: 1px solid #94a3b8;
+  background: #F2F2F7; border: 0;
   border-radius: 999px; padding: 4px 8px;
 }
 .relative-due.overdue { color: #b91c1c; background: #fee2e2; border-color: #fca5a5; }
@@ -359,7 +374,7 @@ body {
 }
 .alert-badge.due { background: #fef3c7; color: #92400e; }
 .alert-badge.sent {
-  border-color: #94a3b8; background: #f8fafc; color: #64748b; font-weight: 600;
+  border: 0; background: #F2F2F7; color: #475569; font-weight: 600;
 }
 
 /* Reabrir concluída em um toque, na seção recolhida. */
@@ -466,4 +481,40 @@ button:focus-visible { outline: 2px solid #4f46e5; outline-offset: 1px; }
 .mic-status {
   margin: 0 0 8px; min-height: 1.1em;
   font-size: 13px; color: #b91c1c; font-weight: 600;
+}
+
+/* Resposta ao toque padrão iOS: feedback imediato em chips, abas,
+   selos tocáveis e botões, com transição curta de ~120ms. */
+.chip-btn, .tab, .icon-btn, .primary, .secondary, .new-idea-btn,
+.priority-btn, .suggested-badge, .postpone-btn, .reopen-btn,
+.mini-btn, .conclude-btn, .done-toggle, .due-soon-badge, .logout,
+.mic-btn, .undo-btn, .undo-close, .link {
+  transition: background-color .12s ease, opacity .12s ease,
+    filter .12s ease, color .12s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.chip-btn:active { background: #E9E9EB; }
+.chip-btn.active:active { background: #c7d2fe; }
+.tab:active { opacity: .8; }
+.icon-btn:active { background: #E9E9EB; }
+.segmented .icon-btn:active { background: rgba(255, 255, 255, .65); }
+.segmented .icon-btn.active:active { background: #F2F2F7; }
+.primary:active { background: #4338ca; }
+.secondary:active { background: #e0e7ff; }
+.suggested-badge:active, .postpone-btn:active,
+.reopen-btn:active { filter: brightness(.95); }
+.done-toggle:active { opacity: .6; }
+.due-soon-badge:active { background: rgba(255, 255, 255, .35); }
+.logout:active { opacity: .7; }
+.mic-btn:active { filter: brightness(.95); }
+.undo-btn:active { background: #4338ca; }
+.undo-close:active { opacity: 1; }
+.link:active { opacity: .65; }
+@media (prefers-reduced-motion: reduce) {
+  .chip-btn, .tab, .icon-btn, .primary, .secondary, .new-idea-btn,
+  .priority-btn, .suggested-badge, .postpone-btn, .reopen-btn,
+  .mini-btn, .conclude-btn, .done-toggle, .due-soon-badge, .logout,
+  .mic-btn, .undo-btn, .undo-close, .link, .done-chevron, .mic-bg {
+    transition: none;
+  }
 }

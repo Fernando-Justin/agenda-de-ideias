@@ -1341,7 +1341,7 @@ export default function App() {
         </div>
         <div className="icon-group">
           <span className="field-label">Prioridade</span>
-          <div className="btn-row">
+          <div className="btn-row segmented">
             {Object.entries(PRIORITIES).map(([value, meta]) => (
               <button key={value} type="button"
                 title={`Prioridade: ${meta.label}`}
@@ -1349,7 +1349,7 @@ export default function App() {
                 aria-pressed={draft.priority === value}
                 className={draft.priority === value ? 'icon-btn choice-btn active' : 'icon-btn choice-btn'}
                 style={draft.priority === value
-                  ? { background: meta.bg, color: meta.color, borderColor: meta.color }
+                  ? { color: meta.color }
                   : undefined}
                 onClick={() => updateDraft({ priority: value })}>
                 <Icon d={ICONS.flag} />
@@ -1361,7 +1361,7 @@ export default function App() {
       <div className="compact-row wide">
         <div className="icon-group">
           <span className="field-label">Status</span>
-          <div className="btn-row">
+          <div className="btn-row segmented">
             {Object.entries(STATUSES).map(([value, meta]) => (
               <button key={value} type="button" disabled={statusLocked}
                 title={`Status: ${meta.label}`}
@@ -1369,7 +1369,7 @@ export default function App() {
                 aria-pressed={shownStatus === value}
                 className={shownStatus === value ? 'icon-btn choice-btn active' : 'icon-btn choice-btn'}
                 style={shownStatus === value
-                  ? { background: meta.bg, color: meta.color, borderColor: meta.color }
+                  ? { color: meta.color }
                   : undefined}
                 onClick={() => updateDraft({ status: value })}>
                 <Icon d={STATUS_ICONS[value]} />
@@ -1685,7 +1685,7 @@ export default function App() {
         <div className="controls-row">
           <div className="control-group">
             <span className="control-label">Status</span>
-            <div className="btn-row">
+            <div className="btn-row segmented">
               {[['aberto', 'Em aberto', ICONS.clock],
                 ['concluidas', 'Concluídas', ICONS.check],
                 ['todas', 'Todas', ICONS.list]]

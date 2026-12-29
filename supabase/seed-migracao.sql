@@ -1,7 +1,8 @@
--- Agenda de Ideias — migração atualizada em 24/12/2026 (4 assuntos, 11 ideias: 1 em aberto, 10 concluídas)
--- Conferido no aplicativo em 24/12/2026: em aberto só Franca 07/01/2027 (Trabalho);
--- encanador concluído em 23/12/2026; item do Paulo Junior não consta mais;
--- Franca com Lucas citado (conferido no empacotamento de 24/12/2026).
+-- Agenda de Ideias — migração atualizada em 27/12/2026 (5 assuntos, 13 ideias: 3 em aberto, 10 concluídas)
+-- Conferido no aplicativo em 27/12/2026: em aberto Franca 07/01/2027 (Trabalho, com Lucas),
+-- 'Comprar ração para gato' (Casa) e 'Olá, tudo bem, gostaria de falar, tudo pronto aqui'
+-- (Conversa), ambas criadas em 26/12/2026 com data sugerida 02/01/2027;
+-- encanador concluído em 23/12/2026; item do Paulo Junior não consta mais.
 -- Idempotente: não duplica.
 -- Troque o e-mail abaixo pelo e-mail do seu usuário do Supabase e rode no SQL Editor.
 do $$
@@ -13,7 +14,7 @@ begin
   select id into v_user_id from auth.users where email = v_email;
   if v_user_id is null then raise exception 'Usuário % não encontrado.', v_email; end if;
   insert into public.categories (user_id, name, color) values
-    (v_user_id,'Trabalho','#2563eb'),(v_user_id,'Escola','#d97706'),(v_user_id,'Viagem','#059669'),(v_user_id,'Casa','#7c3aed')
+    (v_user_id,'Trabalho','#2563eb'),(v_user_id,'Escola','#d97706'),(v_user_id,'Viagem','#059669'),(v_user_id,'Casa','#7c3aed'),(v_user_id,'Conversa','#db2777')
   on conflict (user_id, name) do nothing;
   select id into v_cat from public.categories where user_id=v_user_id and name='Trabalho';
   insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
@@ -86,5 +87,14 @@ Ajustar para gravar a data fim quando clicar em concluir outro ponto aqui é o c
   -- Item 'Falar amanhã com Paulo Junior' não consta mais no aplicativo em 24/12/2026;
   -- remove a linha se uma migração anterior a criou.
   delete from public.ideas where user_id=v_user_id and description='Falar amanhã com Paulo Junior';
-  raise notice 'Seed atualizado concluído: 4 assuntos, 11 ideias (1 em aberto, 10 concluídas).';
+  -- Ideias criadas em 26/12/2026, conferidas no empacotamento de 27/12/2026.
+  select id into v_cat from public.categories where user_id=v_user_id and name='Conversa';
+  insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
+  select v_user_id,v_cat,'Olá, tudo bem, gostaria de falar, tudo pronto aqui','Realizar a conversa',date '2027-01-02',true,{},'media','pendente',false,1,null,to_timestamp(1798285081986/1000.0),to_timestamp(1798285081986/1000.0)
+  where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Olá, tudo bem, gostaria de falar, tudo pronto aqui');
+  select id into v_cat from public.categories where user_id=v_user_id and name='Casa';
+  insert into public.ideas (user_id,category_id,description,objective,due_date,due_date_suggested,people,priority,status,alert,alert_days_before,completed_at,created_at,updated_at)
+  select v_user_id,v_cat,'Comprar ração para gato','Resolver pendência de casa',date '2027-01-02',true,{},'media','pendente',false,1,null,to_timestamp(1798285166360/1000.0),to_timestamp(1798285166360/1000.0)
+  where not exists (select 1 from public.ideas where user_id=v_user_id and category_id=v_cat and description='Comprar ração para gato');
+  raise notice 'Seed atualizado concluído: 5 assuntos, 13 ideias (3 em aberto, 10 concluídas).';
 end $$;
