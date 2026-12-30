@@ -8,6 +8,10 @@ import {
 const PALETTE = ['#2563eb', '#059669', '#d97706', '#db2777', '#7c3aed',
   '#0891b2', '#dc2626', '#65a30d', '#9333ea', '#0d9488'];
 
+// Sugestões de primeiro assunto, quando ainda não há nenhum cadastrado.
+const SUGGESTED_SUBJECTS = ['Trabalho', 'Pessoal', 'Família', 'Viagem',
+  'Financeiro', 'Casa', 'Saúde', 'Estudos'];
+
 // Cor forte só para prioridade/alerta. Ícone de barras de
 // intensidade (especialista UX, 28/12/2026): crítica 3 barras
 // cheias, média 2, baixa 1 — grau legível por contagem + cor,
@@ -197,6 +201,7 @@ export default function App() {
   const [categories, setCategories] = useState([]);
   const [ideas, setIdeas] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -204,6 +209,15 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState('aberto');
   const [groupBy, setGroupBy] = useState('prioridade');
   const [categoryFilter, setCategoryFilter] = useState(null);
+  // Consulta e cadastro de assunto: seção logo abaixo dos chips de
+  // filtro, visível na primeira tela do iPhone (não no fim da lista).
+  const [showSubjects, setShowSubjects] = useState(false);
+  const [newSubjectName, setNewSubjectName] = useState('');
+  const [subjectBusy, setSubjectBusy] = useState(false);
+  const [renamingSubjectId, setRenamingSubjectId] = useState(null);
+  const [renameSubjectName, setRenameSubjectName] = useState('');
+  const [confirmDeleteSubjectId, setConfirmDeleteSubjectId] = useState(null);
+  const newSubjectRef = useRef(null);
   // Selo "hoje/atrasadas" do cabeçalho: filtro tocável da listagem.
   const [dueSoonOnly, setDueSoonOnly] = useState(false);
   // Aviso de data já passada ao salvar (não bloqueia: manter ou hoje).
@@ -278,18 +292,23 @@ export default function App() {
 
   async function loadData() {
     setLoading(true);
-    setError('');
-    const [cats, its] = await Promise.all([
-      supabase.from('categories').select('*').order('name'),
-      supabase.from('ideas').select('*').order('created_at', { ascending: false }),
-    ]);
-    if (cats.error || its.error) {
-      setError((cats.error || its.error).message);
-    } else {
-      setCategories(cats.data || []);
-      setIdeas(its.data || []);
+    setLoadFailed(false);
+    try {
+      const [cats, its] = await Promise.all([
+        supabase.from('categories').select('*').order('name'),
+        supabase.from('ideas').select('*').order('created_at', { ascending: false }),
+      ]);
+      // Uma consulta falhar não descarta a outra: assuntos e ideias
+      // são aplicados separadamente, e a falha vira aviso em
+      // português com "Tentar de novo" (nunca some em silêncio).
+      if (!cats.error) setCategories(cats.data || []);
+      if (!its.error) setIdeas(its.data || []);
+      if (cats.error || its.error) setLoadFailed(true);
+    } catch {
+      setLoadFailed(true);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   }
 
   // Ao abrir o cadastro (nova ideia ou edição), foco direto no campo
@@ -881,6 +900,80 @@ export default function App() {
     setFormOpen(true);
   }
 
+  // Entrada direta para cadastrar assunto a partir da consulta:
+  // expande a seção Assuntos (logo abaixo dos chips) e foca o campo
+  // de novo assunto, sem precisar rolar a lista no iPhone.
+  function openNewSubject() {
+    setShowSubjects(true);
+    requestAnimationFrame(() => requestAnimationFrame(
+      () => newSubjectRef.current?.focus({ preventScroll: false }),
+    ));
+  }
+
+  async function createSubject(rawName) {
+    const name = (rawName || '').trim();
+    if (!name) { setNotice('Escreva o nome do assunto.'); return; }
+    if (categories.some((c) => normalizeText(c.name) === normalizeText(name))) {
+      setNotice(`Já existe um assunto chamado "${name}".`);
+      return;
+    }
+    setSubjectBusy(true);
+    try {
+      const created = await ensureCategory(name);
+      setNewSubjectName('');
+      setNotice(`Assunto "${created.name}" criado.`);
+    } catch {
+      setError('Não consegui criar o assunto.');
+    } finally {
+      setSubjectBusy(false);
+    }
+  }
+
+  async function renameSubject(category) {
+    const name = renameSubjectName.trim();
+    if (!name) return;
+    const clash = categories.find(
+      (c) => c.id !== category.id
+        && normalizeText(c.name) === normalizeText(name),
+    );
+    if (clash) {
+      setNotice(`Já existe um assunto chamado "${clash.name}".`);
+      return;
+    }
+    setSubjectBusy(true);
+    try {
+      const { error: err } = await supabase.from('categories')
+        .update({ name }).eq('id', category.id);
+      if (err) throw err;
+      setCategories((prev) => prev
+        .map((c) => (c.id === category.id ? { ...c, name } : c))
+        .sort((a, b) => a.name.localeCompare(b.name)));
+      setRenamingSubjectId(null);
+      setNotice('Assunto renomeado.');
+    } catch {
+      setError('Não consegui renomear o assunto.');
+    } finally {
+      setSubjectBusy(false);
+    }
+  }
+
+  async function deleteSubject(category) {
+    setSubjectBusy(true);
+    try {
+      const { error: err } = await supabase.from('categories')
+        .delete().eq('id', category.id);
+      if (err) throw err;
+      setCategories((prev) => prev.filter((c) => c.id !== category.id));
+      if (categoryFilter === category.id) setCategoryFilter(null);
+      setConfirmDeleteSubjectId(null);
+      setNotice('Assunto apagado.');
+    } catch {
+      setError('Não consegui apagar o assunto.');
+    } finally {
+      setSubjectBusy(false);
+    }
+  }
+
   function closeForm() {
     if (listeningRef.current) stopListening('descartar');
     setMicNotice('');
@@ -1317,9 +1410,8 @@ export default function App() {
   const showSubjectInput = showNewSubject || categories.length === 0
     || (Boolean(draft.categoryName.trim()) && !subjectIsKnown(draft.categoryName));
 
-  const draftFields = (
-    <div className="fields">
-      <div className="field wide">
+  const subjectField = (
+      <div className="field wide subject-field">
         <span className="field-label">Assunto</span>
         <div className="subject-row">
           {categories.map((c) => (
@@ -1333,13 +1425,13 @@ export default function App() {
             </button>
           ))}
           <button type="button" title="Novo assunto" aria-label="Novo assunto"
-            className="icon-btn choice-btn"
+            className="chip-btn subject-chip new-subject-btn"
             onClick={() => {
               setShowNewSubject(true);
               updateDraft({ categoryName: '' });
               requestAnimationFrame(() => subjectInputRef.current?.focus());
             }}>
-            <Icon d={ICONS.plus} />
+            <Icon d={ICONS.plus} size={15} /> Novo assunto
           </button>
         </div>
         {showSubjectInput && (
@@ -1354,6 +1446,11 @@ export default function App() {
           </>
         )}
       </div>
+  );
+
+  const renderDraftFields = (includeSubject = true) => (
+    <div className="fields">
+      {includeSubject && subjectField}
       <label className="wide">Ideia
         <textarea ref={descriptionRef} rows={5} value={draft.description} placeholder="Descritivo da ideia"
           onChange={(e) => updateDraft({ description: e.target.value })} />
@@ -1657,6 +1754,8 @@ export default function App() {
                   : editingId ? 'Salvar alterações' : 'Salvar ideia'}
             </button>
           </div>
+          {error && <p className="error" role="alert">{error}</p>}
+          {notice && <p className="notice">{notice}</p>}
           {pastDateDraft && (
             <div className="past-date-prompt" role="alert">
               <span>Essa data já passou ({fmtDate(pastDateDraft.dueDate)}), manter?</span>
@@ -1682,6 +1781,9 @@ export default function App() {
           )}
           {tab === 'texto' && (
             <>
+              {/* Assuntos antes do campo de ditar: no iPhone o teclado
+                  aberto escondia os chips abaixo da dobra. */}
+              <div className="fields subject-first">{subjectField}</div>
               <div className={freeText.trim() ? 'free-text-wrap has-text' : 'free-text-wrap'}>
                 <span className="mic-bg" aria-hidden="true">
                   <Icon d={ICONS.mic} size={110} />
@@ -1719,13 +1821,21 @@ export default function App() {
               )}
             </>
           )}
-          {draftFields}
+          {renderDraftFields(tab !== 'texto')}
         </fieldset>
         </section>
       )}
 
-      {error && <p className="error">{error}</p>}
-      {notice && <p className="notice">{notice}</p>}
+      {!formOpen && error && <p className="error">{error}</p>}
+      {!formOpen && notice && <p className="notice">{notice}</p>}
+      {loadFailed && (
+        <div className="load-error" role="alert">
+          <span>Não consegui carregar os assuntos e as ideias.</span>
+          <button type="button" className="secondary" onClick={loadData}>
+            Tentar de novo
+          </button>
+        </div>
+      )}
 
       {!formOpen && (
       <>
@@ -1770,6 +1880,12 @@ export default function App() {
           <button aria-pressed={categoryFilter === null}
             className={categoryFilter === null ? 'chip-btn subject-chip active' : 'chip-btn subject-chip'}
             onClick={() => setCategoryFilter(null)}>Todos</button>
+          {loading && categories.length === 0 && (
+            <span className="subjects-empty">Carregando assuntos…</span>
+          )}
+          {!loading && !loadFailed && categories.length === 0 && (
+            <span className="subjects-empty">Nenhum assunto ainda</span>
+          )}
           {categories.map((c) => {
             const openCount = ideas.filter(
               (i) => i.category_id === c.id && i.status !== 'concluida',
@@ -1785,7 +1901,136 @@ export default function App() {
               </button>
             );
           })}
+          <button type="button" aria-label="Novo assunto"
+            className="chip-btn subject-chip new-subject-btn"
+            onClick={openNewSubject}>
+            <Icon d={ICONS.plus} size={15} /> Novo assunto
+          </button>
         </div>
+      </section>
+
+      <section className="subjects-section" aria-label="Assuntos">
+        <button type="button" className="subjects-toggle"
+          aria-expanded={showSubjects}
+          aria-label={showSubjects
+            ? 'Recolher assuntos'
+            : 'Assuntos: consultar e cadastrar'}
+          onClick={() => setShowSubjects((v) => !v)}>
+          <span className="subjects-toggle-label">
+            Assuntos
+            <span className="subjects-toggle-hint">
+              {categories.length}{' '}
+              {categories.length === 1 ? 'assunto' : 'assuntos'} · consultar
+              e cadastrar
+            </span>
+          </span>
+          <span className={showSubjects
+            ? 'done-chevron open' : 'done-chevron'}>
+            <Icon d={ICONS.chevronDown} size={17} />
+          </span>
+        </button>
+        {showSubjects && (
+          <div className="subjects-card">
+            <form className="new-subject-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                createSubject(newSubjectName);
+              }}>
+              <input ref={newSubjectRef} value={newSubjectName}
+                maxLength={80} placeholder="Novo assunto"
+                aria-label="Nome do novo assunto"
+                onChange={(e) => setNewSubjectName(e.target.value)} />
+              <button type="submit" className="primary create-subject-btn"
+                disabled={subjectBusy}>
+                <Icon d={ICONS.plus} size={14} /> Criar
+              </button>
+            </form>
+            {categories.length === 0 ? (
+              <div className="subject-row subjects-suggested">
+                {SUGGESTED_SUBJECTS.map((name, index) => (
+                  <button key={name} type="button"
+                    className="chip-btn subject-chip"
+                    disabled={subjectBusy}
+                    onClick={() => createSubject(name)}>
+                    <span className="dot"
+                      style={{ background: PALETTE[index % PALETTE.length] }} />
+                    + {name}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <ul className="subjects-list">
+                {categories.map((c) => {
+                  const openCount = ideas.filter(
+                    (i) => i.category_id === c.id && i.status !== 'concluida',
+                  ).length;
+                  const totalCount = ideas.filter(
+                    (i) => i.category_id === c.id,
+                  ).length;
+                  if (renamingSubjectId === c.id) {
+                    return (
+                      <li key={c.id} className="subject-item">
+                        <input value={renameSubjectName} maxLength={80}
+                          aria-label={`Novo nome para ${c.name}`}
+                          onChange={(e) => setRenameSubjectName(e.target.value)} />
+                        <button type="button" className="secondary"
+                          disabled={subjectBusy}
+                          onClick={() => renameSubject(c)}>Salvar</button>
+                        <button type="button" className="secondary"
+                          onClick={() => setRenamingSubjectId(null)}>
+                          Cancelar
+                        </button>
+                      </li>
+                    );
+                  }
+                  return (
+                    <li key={c.id} className="subject-item">
+                      <span className="dot subject-dot"
+                        style={{ background: categoryColor(c, categories) }} />
+                      <span className="subject-item-text">
+                        <span className="subject-item-name">{c.name}</span>
+                        <span className="subject-item-counts">
+                          {openCount} em aberto · {totalCount} no total
+                        </span>
+                      </span>
+                      {confirmDeleteSubjectId === c.id ? (
+                        <>
+                          <span className="subject-confirm">Apagar?</span>
+                          <button type="button"
+                            className="secondary danger-btn"
+                            disabled={subjectBusy}
+                            onClick={() => deleteSubject(c)}>Apagar</button>
+                          <button type="button" className="secondary"
+                            onClick={() => setConfirmDeleteSubjectId(null)}>
+                            Cancelar
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button type="button" className="mini-btn"
+                            title="Renomear"
+                            aria-label={`Renomear assunto ${c.name}`}
+                            onClick={() => {
+                              setRenameSubjectName(c.name);
+                              setRenamingSubjectId(c.id);
+                            }}>
+                            <Icon d={ICONS.pencil} size={13} />
+                          </button>
+                          <button type="button" className="mini-btn danger"
+                            title="Apagar" disabled={totalCount > 0}
+                            aria-label={`Apagar assunto ${c.name}`}
+                            onClick={() => setConfirmDeleteSubjectId(c.id)}>
+                            <Icon d={ICONS.trash} size={13} />
+                          </button>
+                        </>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
       </section>
 
       <h2 className="list-title">
