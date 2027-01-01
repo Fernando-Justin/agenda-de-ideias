@@ -4,38 +4,29 @@ import { interpretText, normalizeText, suggestedDate } from './lib/interpret.js'
 import {
   createVoiceTriggerWatcher, detectTrailingTrigger,
 } from './lib/voiceTrigger.js';
-
-const PALETTE = ['#2563eb', '#059669', '#d97706', '#db2777', '#7c3aed',
-  '#0891b2', '#dc2626', '#65a30d', '#9333ea', '#0d9488'];
-
-// Sugestões de primeiro assunto, quando ainda não há nenhum cadastrado.
-const SUGGESTED_SUBJECTS = ['Trabalho', 'Pessoal', 'Família', 'Viagem',
-  'Financeiro', 'Casa', 'Saúde', 'Estudos'];
-
-// Cor forte só para prioridade/alerta. Ícone de barras de
-// intensidade (especialista UX, 28/12/2026): crítica 3 barras
-// cheias, média 2, baixa 1 — grau legível por contagem + cor,
-// mesmo sem seleção e sem depender só de cor. iconColor vale no
-// selecionado (pílula branca) e iconColorIdle no não selecionado
-// (sobre o trilho #E9E9EB), sempre colorido.
-const PRIORITIES = {
-  critica: { label: 'Crítica', color: '#b91c1c', bg: '#fee2e2', border: '#fca5a5', rank: 0, bars: 3, iconColor: '#B91C1C', iconColorIdle: '#C2413B' },
-  media: { label: 'Média', color: '#92400e', bg: '#fef3c7', border: '#fcd34d', rank: 1, bars: 2, iconColor: '#92400E', iconColorIdle: '#B45309' },
-  baixa: { label: 'Baixa', color: '#475569', bg: '#f1f5f9', border: '#94a3b8', rank: 2, bars: 1, iconColor: '#475569', iconColorIdle: '#64748B' },
-};
-
-// Prioridade em um toque no cartão em aberto:
-// baixa → média → crítica → baixa.
-const PRIORITY_CYCLE = { baixa: 'media', media: 'critica', critica: 'baixa' };
-
-// Status neutro no cartão (borda fina + texto escuro): a cor forte
-// fica reservada para prioridade e alerta.
-const STATUSES = {
-  pendente: { label: 'Pendente', color: '#334155', bg: '#ffffff', border: '#94a3b8' },
-  futuro: { label: 'Futuro', color: '#334155', bg: '#ffffff', border: '#94a3b8' },
-  em_andamento: { label: 'Em andamento', color: '#334155', bg: '#ffffff', border: '#94a3b8' },
-  concluida: { label: 'Concluída', color: '#334155', bg: '#ffffff', border: '#94a3b8' },
-};
+import {
+  PALETTE, PRIORITIES, PRIORITY_CYCLE, STATUSES, SUGGESTED_SUBJECTS,
+  categoryColor,
+} from './lib/constants.js';
+import {
+  addDaysISO, fmtDate, lastCompletionLabel, todayISO,
+} from './lib/dates.js';
+import {
+  findProbableDuplicate, findSubject, matchesQuickView,
+  quickViewCounts, reviewUncertainties, trashDaysLeft, trashItems,
+} from './lib/rules.js';
+import { describeVoicePatch, parseVoiceCommand } from './lib/voiceCommand.js';
+import {
+  addLocalTrash, clearDraft, dequeue, enqueue, loadCache, loadContext,
+  loadDraft, loadLocalTrash, loadQueue, removeLocalTrash, saveCache,
+  saveContext, saveDraft,
+} from './lib/storage.js';
+import { buildBackup, planImport, validateBackup } from './lib/backup.js';
+import { ICONS, Icon, PriorityIcon, STATUS_ICONS } from './components/icons.jsx';
+import { IdeaCard } from './components/IdeaCard.jsx';
+import { DraftFields } from './components/DraftFields.jsx';
+import { DataSection } from './components/DataSection.jsx';
+import { useOnlineStatus } from './hooks/useOnlineStatus.js';
 
 const emptyDraft = () => ({
   categoryName: '',
@@ -50,52 +41,6 @@ const emptyDraft = () => ({
   alertDaysBefore: 1,
 });
 
-function fmtDate(iso) {
-  if (!iso) return '';
-  const [y, m, d] = iso.slice(0, 10).split('-');
-  return `${d}/${m}/${y}`;
-}
-
-function todayISO() {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-function addDaysISO(iso, days) {
-  const d = new Date(`${iso}T12:00:00`);
-  d.setDate(d.getDate() + days);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-// Prazo relativo discreto no cartão (só itens em aberto), ao lado da
-// data, sem repeti-la: "hoje", "amanhã", "em 5 dias", "atrasada há 2 dias".
-function relativeDueLabel(iso) {
-  if (!iso) return null;
-  const dayMs = 24 * 60 * 60 * 1000;
-  const due = new Date(`${iso.slice(0, 10)}T12:00:00`);
-  const today = new Date(`${todayISO()}T12:00:00`);
-  const diff = Math.round((due - today) / dayMs);
-  if (diff === 0) return { text: 'hoje', overdue: false };
-  if (diff === 1) return { text: 'amanhã', overdue: false };
-  if (diff > 1) return { text: `em ${diff} dias`, overdue: false };
-  if (diff === -1) return { text: 'atrasada há 1 dia', overdue: true };
-  return { text: `atrasada há ${-diff} dias`, overdue: true };
-}
-
-// Selo discreto de alerta pedido no cartão: data do aviso
-// (vencimento menos os dias antes); depois que a data do aviso
-// passa, vira "alerta enviado" em tom apagado. Sem alerta, nada.
-function alertBadge(idea) {
-  if (!idea.alert || idea.status === 'concluida' || !idea.due_date) return null;
-  const alertDate = addDaysISO(idea.due_date, -(idea.alert_days_before || 0));
-  if (alertDate < todayISO()) return { text: 'alerta enviado', sent: true };
-  return { text: `alerta ${fmtDate(alertDate).slice(0, 5)}`, sent: false };
-}
-
-// Trava leve do Salvar direto: texto livre terminando em palavra de
-// ligação ("de", "para", "e", "antes de"...) parece ditado cortado.
 const TRUNCATED_ENDINGS = new Set([
   'de', 'para', 'pra', 'e', 'com', 'em', 'no', 'na', 'nos', 'nas',
   'do', 'da', 'dos', 'das', 'ao', 'a', 'que', 'ou', 'mas', 'por',
@@ -111,84 +56,6 @@ function looksTruncated(text) {
 
 // Pessoas citadas no cartão: chip discreto só com o primeiro nome da
 // primeira pessoa; as demais viram "+1", "+2"... Sem pessoas, nada.
-function peopleChipLabel(people) {
-  const names = (people || []).map((p) => String(p).trim()).filter(Boolean);
-  if (names.length === 0) return null;
-  const firstName = names[0].split(/\s+/)[0];
-  return names.length > 1 ? `com ${firstName} +${names.length - 1}` : `com ${firstName}`;
-}
-
-function categoryColor(cat, categories) {
-  if (cat?.color) return cat.color;
-  const idx = categories.findIndex((c) => c.id === cat?.id);
-  return PALETTE[Math.abs(idx) % PALETTE.length];
-}
-
-const Icon = ({ d, size = 15 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
-    stroke="currentColor" strokeWidth="2" strokeLinecap="round"
-    strokeLinejoin="round" aria-hidden="true">
-    <path d={d} />
-  </svg>
-);
-const ICONS = {
-  check: 'M20 6 9 17l-5-5',
-  reopen: 'M3 12a9 9 0 1 0 3-6.7L3 8',
-  pencil: 'M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z',
-  trash: 'M3 6h18M8 6V4h8v2m1 0-1 14H8L7 6m5 5v6',
-  folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z',
-  calendar: 'M5 5h14v16H5zM5 10h14M8 3v4M16 3v4',
-  list: 'M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01',
-  bell: 'M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8M10.3 21a2 2 0 0 0 3.4 0',
-  clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7v5l3 2',
-  arrowRight: 'M5 12h14M13 6l6 6-6 6',
-  play: 'M6 4l14 8-14 8Z',
-  plus: 'M12 5v14M5 12h14',
-  x: 'M18 6 6 18M6 6l12 12',
-  mic: 'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3ZM19 10v2a7 7 0 0 1-14 0v-2M12 19v3',
-  chevronDown: 'm6 9 6 6 6-6',
-};
-
-// Rótulo curto da última conclusão, para a seção recolhida:
-// "última hoje", "última ontem", "última há 3 dias" ou a data.
-function lastCompletionLabel(completedAt) {
-  if (!completedAt) return '';
-  const dayMs = 24 * 60 * 60 * 1000;
-  const done = new Date(completedAt);
-  const doneDay = new Date(done.getFullYear(), done.getMonth(), done.getDate());
-  const today = new Date(`${todayISO()}T00:00:00`);
-  const diff = Math.round((today - doneDay) / dayMs);
-  if (diff <= 0) return 'última hoje';
-  if (diff === 1) return 'última ontem';
-  if (diff < 30) return `última há ${diff} dias`;
-  return `última em ${fmtDate(completedAt)}`;
-}
-
-// Barras ascendentes de intensidade: cheias em opacidade 1, as
-// restantes "fantasma" (0,28) mantendo a silhueta da escala.
-const PRIORITY_BARS = [
-  { x: 3, y: 15, width: 4, height: 5 },
-  { x: 10, y: 10.5, width: 4, height: 9.5 },
-  { x: 17, y: 6, width: 4, height: 14 },
-];
-const PriorityIcon = ({ bars, size = 20 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor"
-    aria-hidden="true">
-    {PRIORITY_BARS.map((bar, i) => (
-      <rect key={bar.x} {...bar} rx="1" opacity={i < bars ? 1 : 0.28} />
-    ))}
-  </svg>
-);
-
-const STATUS_ICONS = {
-  pendente: ICONS.clock,
-  futuro: ICONS.arrowRight,
-  em_andamento: ICONS.play,
-  concluida: ICONS.check,
-};
-
-// Sinais explícitos no texto: só eles podem trocar prioridade/status/alerta
-// numa revisão que preserva edições manuais (ver handleReview).
 const PRIORITY_SIGNAL = /cr[íi]tic|urgente|prioridade (alta|m[áa]xima|baixa)|muito importante|sem pressa|quando der|pouca import[âa]ncia/i;
 const STATUS_SIGNAL = /em andamento|j[áa] comecei|estou fazendo|\bfuturo\b|mais pra frente|depois eu vejo/i;
 const ALERT_SIGNAL = /me alerta|me lembra|alerta|lembrete|avisa(r)? (antes|na v[ée]spera)/i;
@@ -218,8 +85,28 @@ export default function App() {
   const [renameSubjectName, setRenameSubjectName] = useState('');
   const [confirmDeleteSubjectId, setConfirmDeleteSubjectId] = useState(null);
   const newSubjectRef = useRef(null);
-  // Selo "hoje/atrasadas" do cabeçalho: filtro tocável da listagem.
-  const [dueSoonOnly, setDueSoonOnly] = useState(false);
+  // Visões rápidas do topo: hoje, atrasadas ou críticas.
+  const [quickView, setQuickView] = useState(null);
+  const online = useOnlineStatus();
+  const [queue, setQueue] = useState(() => loadQueue());
+  const [schemaReady, setSchemaReady] = useState(null); // null=conferindo
+  const [savedSummary, setSavedSummary] = useState(null);
+  const [highlightId, setHighlightId] = useState(null);
+  const [duplicatePrompt, setDuplicatePrompt] = useState(null);
+  const [conflictPrompt, setConflictPrompt] = useState(null);
+  const [doubts, setDoubts] = useState([]);
+  const [reviewMode, setReviewMode] = useState(false);
+  const [showTrash, setShowTrash] = useState(false);
+  const [localTrash, setLocalTrash] = useState(() => loadLocalTrash());
+  const [importPlan, setImportPlan] = useState(null);
+  const [dataBusy, setDataBusy] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [micPhase, setMicPhase] = useState('idle'); // idle|gravando|quase
+  const [micLevel, setMicLevel] = useState(0);
+  const [silenceLeft, setSilenceLeft] = useState(null);
+  const editingBaseRef = useRef(null); // updated_at ao abrir a edição
+  const syncingRef = useRef(false);
+  const contextRestoredRef = useRef(false);
   // Aviso de data já passada ao salvar (não bloqueia: manter ou hoje).
   const [pastDateDraft, setPastDateDraft] = useState(null);
   // Concluídas começam recolhidas; um toque expande/recolhe.
@@ -286,9 +173,30 @@ export default function App() {
       setSession(data.session);
       setAuthLoading(false);
     });
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
+    const { data: sub } = supabase.auth.onAuthStateChange((event, s) => {
+      // Sessão expirada: rascunho, filtros e posição ficam guardados
+      // localmente e voltam depois do re-login (nada se perde).
+      if (!s && event === 'SIGNED_OUT') setSessionExpired(true);
+      if (s) setSessionExpired(false);
+      setSession(s);
+    });
     return () => sub.subscription.unsubscribe();
   }, []);
+
+  // Confere se o schema novo (deleted_at, alert_sent_at) já foi
+  // rodado no painel. Sem ele, o app degrada com aviso em português
+  // e lixeira local de reserva, sem travar a lista.
+  async function probeSchema() {
+    try {
+      const { error: err } = await supabase.from('ideas')
+        .select('id,deleted_at,alert_sent_at').limit(1);
+      setSchemaReady(!err);
+      return !err;
+    } catch {
+      setSchemaReady(false);
+      return false;
+    }
+  }
 
   async function loadData() {
     setLoading(true);
@@ -298,18 +206,20 @@ export default function App() {
         supabase.from('categories').select('*').order('name'),
         supabase.from('ideas').select('*').order('created_at', { ascending: false }),
       ]);
-      // Uma consulta falhar não descarta a outra: assuntos e ideias
-      // são aplicados separadamente, e a falha vira aviso em
-      // português com "Tentar de novo" (nunca some em silêncio).
       if (!cats.error) setCategories(cats.data || []);
       if (!its.error) setIdeas(its.data || []);
       if (cats.error || its.error) setLoadFailed(true);
+      if (!cats.error && !its.error && session?.user?.id) {
+        saveCache(session.user.id, cats.data || [], its.data || []);
+      }
     } catch {
       setLoadFailed(true);
     } finally {
       setLoading(false);
     }
   }
+  const loadDataRef = useRef(loadData);
+  loadDataRef.current = loadData;
 
   // Ao abrir o cadastro (nova ideia ou edição), foco direto no campo
   // de digitar/ditar, com cursor no campo ao abrir pelo toque.
@@ -328,11 +238,81 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [formOpen]);
 
+  // Ao entrar: cache da última lista na hora, contexto e rascunho
+  // restaurados, depois atualização, schema, fila e realtime.
   useEffect(() => {
-    if (session) loadData();
-    else { setCategories([]); setIdeas([]); }
+    if (!session?.user?.id) return undefined;
+    const userId = session.user.id;
+    const cache = loadCache(userId);
+    if (cache) { setCategories(cache.categories); setIdeas(cache.ideas); }
+    if (!contextRestoredRef.current) {
+      contextRestoredRef.current = true;
+      const ctx = loadContext();
+      if (ctx) {
+        if (ctx.search) setSearch(ctx.search);
+        if (ctx.statusFilter) setStatusFilter(ctx.statusFilter);
+        if (ctx.groupBy) setGroupBy(ctx.groupBy);
+        if (ctx.categoryFilter) setCategoryFilter(ctx.categoryFilter);
+        if (ctx.quickView) setQuickView(ctx.quickView);
+        if (ctx.scrollY) {
+          requestAnimationFrame(() => window.scrollTo(0, ctx.scrollY));
+        }
+      }
+      const saved = loadDraft();
+      if (saved) {
+        setFreeText(saved.freeText || '');
+        setDraft({ ...emptyDraft(), ...saved.draft });
+        setTab(saved.tab || 'texto');
+        setEditingId(saved.editingId || null);
+        setFieldsEdited(Boolean(saved.fieldsEdited));
+        setFormOpen(true);
+        setNotice('Rascunho recuperado — confira e salve.');
+      }
+    }
+    probeSchema();
+    loadDataRef.current();
+    // Realtime: outra tela mudou, esta atualiza (se a publicação
+    // estiver ativa no Supabase; o schema novo a prepara).
+    const channel = supabase.channel(`agenda-${userId}`)
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'ideas', filter: `user_id=eq.${userId}` },
+        () => loadDataRef.current())
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'categories', filter: `user_id=eq.${userId}` },
+        () => loadDataRef.current())
+      .subscribe();
+    // Voltar para a aba/app também atualiza.
+    const onVisible = () => {
+      if (!document.hidden) loadDataRef.current();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      supabase.removeChannel(channel);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.user?.id]);
+
+  // Contexto da tela guardado para sessão expirada e reabertura.
+  useEffect(() => {
+    if (!session) return undefined;
+    const save = () => saveContext({
+      search, statusFilter, groupBy, categoryFilter, quickView,
+      scrollY: window.scrollY,
+    });
+    save();
+    window.addEventListener('scroll', save, { passive: true });
+    return () => window.removeEventListener('scroll', save);
+  }, [session, search, statusFilter, groupBy, categoryFilter, quickView]);
+
+  // Rascunho preservado: ditado e formulário sobrevivem a fechar,
+  // sessão expirada e falta de rede. Salvar ou fechar limpa.
+  useEffect(() => {
+    if (!formOpen) return;
+    saveDraft({ freeText, draft, tab, editingId, fieldsEdited });
+  }, [formOpen, freeText, draft, tab, editingId, fieldsEdited]);
 
   async function handleLogin(e) {
     e.preventDefault();
@@ -341,31 +321,142 @@ export default function App() {
     if (err) setError('Não consegui entrar. Confira e-mail e senha.');
   }
 
+  function isNetworkError(err) {
+    return !navigator.onLine
+      || /fetch|network|failed to fetch|load failed/i.test(err?.message || '');
+  }
+
+  function queueOp(op) {
+    const entry = enqueue(op);
+    setQueue(loadQueue());
+    return entry;
+  }
+
+  async function applyQueueOp(op) {
+    const { payload } = op;
+    if (op.type === 'create-subject') {
+      await ensureCategory(payload.name);
+    } else if (op.type === 'save-idea') {
+      const category = await ensureCategory(payload.categoryName);
+      const row = { ...payload.row, user_id: session.user.id, category_id: category.id };
+      const query = payload.editingId
+        ? supabase.from('ideas').update(row).eq('id', payload.editingId)
+        : supabase.from('ideas').insert(row);
+      const { error: err } = await query;
+      if (err) throw err;
+    } else if (op.type === 'update-idea') {
+      const { error: err } = await supabase.from('ideas')
+        .update(payload.patch).eq('id', payload.id);
+      if (err) throw err;
+    } else if (op.type === 'trash-idea') {
+      const query = schemaReady
+        ? supabase.from('ideas')
+          .update({ deleted_at: payload.deletedAt }).eq('id', payload.id)
+        : supabase.from('ideas').delete().eq('id', payload.id);
+      const { error: err } = await query;
+      if (err) throw err;
+    } else if (op.type === 'restore-idea') {
+      if (schemaReady) {
+        const { error: err } = await supabase.from('ideas')
+          .update({ deleted_at: null }).eq('id', payload.idea.id);
+        if (err) throw err;
+      } else {
+        const idea = payload.idea;
+        const { error: err } = await supabase.from('ideas').insert({
+          id: idea.id, user_id: session.user.id,
+          category_id: idea.category_id, description: idea.description,
+          objective: idea.objective, due_date: idea.due_date,
+          due_date_suggested: idea.due_date_suggested,
+          people: idea.people || [], priority: idea.priority,
+          status: idea.status, alert: idea.alert,
+          alert_days_before: idea.alert_days_before,
+          completed_at: idea.completed_at, created_at: idea.created_at,
+        });
+        if (err && !/duplicate|already exists/i.test(err.message || '')) throw err;
+        removeLocalTrash(idea.id);
+        setLocalTrash(loadLocalTrash());
+      }
+    }
+  }
+
+  async function syncQueue() {
+    if (!online || !session || syncingRef.current) return;
+    const pending = loadQueue();
+    if (pending.length === 0) return;
+    syncingRef.current = true;
+    try {
+      for (const op of pending) {
+        await applyQueueOp(op);
+        dequeue(op.id);
+        setQueue(loadQueue());
+      }
+      setNotice('Tudo sincronizado.');
+      await loadDataRef.current();
+    } catch {
+      // Fica na fila para a próxima volta da rede; nada se perde.
+      setQueue(loadQueue());
+    } finally {
+      syncingRef.current = false;
+    }
+  }
+  const syncQueueRef = useRef(syncQueue);
+  syncQueueRef.current = syncQueue;
+
+  useEffect(() => {
+    if (online && session && queue.length > 0) syncQueueRef.current();
+  }, [online, session, queue.length]);
+
+  // Atualização de um item com fila offline: sem rede, aplica na
+  // tela como aguardando sincronizar e grava quando voltar.
+  async function mutateIdea(idea, patch) {
+    const optimistic = { ...idea, ...patch, pendingSync: !online };
+    setIdeas((prev) => prev.map((i) => (i.id === idea.id ? optimistic : i)));
+    if (!online) {
+      queueOp({ type: 'update-idea', payload: { id: idea.id, patch } });
+      return true;
+    }
+    const { error: err } = await supabase.from('ideas')
+      .update(patch).eq('id', idea.id);
+    if (err) {
+      if (isNetworkError(err)) {
+        queueOp({ type: 'update-idea', payload: { id: idea.id, patch } });
+        setIdeas((prev) => prev.map(
+          (i) => (i.id === idea.id ? { ...optimistic, pendingSync: true } : i),
+        ));
+        return true;
+      }
+      setIdeas((prev) => prev.map((i) => (i.id === idea.id ? idea : i)));
+      setError('Não consegui gravar. Confira a conexão e tente de novo.');
+      return false;
+    }
+    return true;
+  }
+
   const catById = useMemo(
     () => Object.fromEntries(categories.map((c) => [c.id, c])),
     [categories],
   );
 
+  const liveIdeas = useMemo(() => ideas.filter((i) => !i.deleted_at), [ideas]);
   const counters = useMemo(() => {
-    const open = ideas.filter((i) => i.status !== 'concluida');
+    const open = liveIdeas.filter((i) => i.status !== 'concluida');
     const in7 = addDaysISO(todayISO(), 7);
     return {
       open: open.length,
       critical: open.filter((i) => i.priority === 'critica').length,
       next7: open.filter((i) => i.due_date && i.due_date <= in7).length,
-      done: ideas.filter((i) => i.status === 'concluida').length,
-      dueSoon: open.filter((i) => i.due_date && i.due_date <= todayISO()).length,
+      done: liveIdeas.filter((i) => i.status === 'concluida').length,
+      ...quickViewCounts(liveIdeas, todayISO()),
     };
-  }, [ideas]);
+  }, [liveIdeas]);
 
   const visibleIdeas = useMemo(() => {
     const q = normalizeText(search);
-    return ideas.filter((i) => {
+    return liveIdeas.filter((i) => {
       if (statusFilter === 'aberto' && i.status === 'concluida') return false;
       if (statusFilter === 'concluidas' && i.status !== 'concluida') return false;
       if (categoryFilter && i.category_id !== categoryFilter) return false;
-      if (dueSoonOnly && (i.status === 'concluida' || !i.due_date
-        || i.due_date > todayISO())) return false;
+      if (!matchesQuickView(i, quickView, todayISO())) return false;
       if (q) {
         const hay = normalizeText(
           `${i.description} ${i.objective || ''} ${catById[i.category_id]?.name || ''} ${(i.people || []).join(' ')}`,
@@ -374,7 +465,7 @@ export default function App() {
       }
       return true;
     });
-  }, [ideas, search, statusFilter, categoryFilter, dueSoonOnly, catById]);
+  }, [liveIdeas, search, statusFilter, categoryFilter, quickView, catById]);
 
   // Na visão "Todas", as concluídas saem das seções agrupadas e vão
   // para a seção recolhida no fim da listagem.
@@ -522,6 +613,18 @@ export default function App() {
       setError('Escreva ou dite a ideia começando pelo assunto.');
       return;
     }
+    // Correção por voz na revisão: comando curto ajusta o campo e
+    // não grava ("prioridade crítica", "muda a data para sexta").
+    if (reviewMode && override !== null && !editingId) {
+      const patch = parseVoiceCommand(override, categories);
+      if (patch) {
+        setDraft((prev) => ({ ...prev, ...patch }));
+        setFieldsEdited(true);
+        setNotice(`Ajustado: ${describeVoicePatch(patch)}. Confira e salve.`);
+        setFreeText('');
+        return;
+      }
+    }
     const result = interpretText(sourceText, categories);
     if (!result) {
       setError('Não consegui interpretar — confira os campos e salve.');
@@ -540,6 +643,9 @@ export default function App() {
       }
     }
     setDraft(next);
+    setDoubts(reviewUncertainties(next, categories, {
+      truncated: fromFreeText && looksTruncated(currentFreeText),
+    }));
     clearSaveFailure();
     setShowNewSubject(Boolean(next.categoryName.trim()) && !subjectIsKnown(next.categoryName));
     // Texto aparentemente truncado: só revisão, sem gravar direto.
@@ -559,7 +665,8 @@ export default function App() {
     // para o Salvar gravar os campos conferidos.
     if (opts.reviewOnly) {
       setFieldsEdited(true);
-      setNotice('Confira e salve.');
+      setReviewMode(true);
+      setNotice('Confira e salve. Para corrigir falando, dite "prioridade crítica" ou "muda a data para sexta".');
       return;
     }
     setFieldsEdited(false);
@@ -605,6 +712,9 @@ export default function App() {
   // para nenhum resultado tardio gravar ideia descartada.
   function stopListening(reason) {
     micStopReasonRef.current = reason;
+    setMicPhase('idle');
+    setMicLevel(0);
+    setSilenceLeft(null);
     triggerWatcherRef.current?.cancel();
     clearSilenceTimer();
     clearRestartTimer();
@@ -687,10 +797,24 @@ export default function App() {
     finishListening('silencio');
   }
 
+  const silenceDeadlineRef = useRef(null);
   function armSilenceTimer(ms = 6000) {
     clearSilenceTimer();
+    silenceDeadlineRef.current = { at: Date.now() + ms, total: ms };
     silenceTimerRef.current = setTimeout(handleSilenceTimeout, ms);
   }
+  // Anel de contagem do silêncio ao redor do microfone.
+  useEffect(() => {
+    if (!listening) return undefined;
+    const tick = () => {
+      const d = silenceDeadlineRef.current;
+      if (!d) { setSilenceLeft(null); return; }
+      setSilenceLeft(Math.max(0, Math.min(1, (d.at - Date.now()) / d.total)));
+    };
+    tick();
+    const id = setInterval(tick, 120);
+    return () => clearInterval(id);
+  }, [listening]);
 
   function startListening() {
     if (savingRef.current || listeningRef.current) return;
@@ -714,6 +838,8 @@ export default function App() {
     micGenerationRef.current = generation;
     listeningRef.current = true;
     setListening(true);
+    setMicPhase('gravando');
+    setMicLevel(0);
     setError('');
     setNotice('');
     setMicNotice('');
@@ -764,7 +890,10 @@ export default function App() {
         setPastDateDraft(null);
         // Gatilho no fim arma o encerramento em ~1,8s de pausa;
         // seguir falando cancela (ver voiceTrigger.js).
-        voiceTriggerWatcher().observe(full);
+        const hit = voiceTriggerWatcher().observe(full);
+        setMicPhase(hit ? 'quase' : 'gravando');
+        setMicLevel(Math.min(5, 1 + Math.floor(interim.length / 6)
+          + (event.results[event.resultIndex]?.[0]?.confidence > 0.8 ? 1 : 0)));
         armSilenceTimer(6000); // fala detectada reinicia os 6s
       };
       rec.onerror = (event) => {
@@ -920,10 +1049,16 @@ export default function App() {
     setSubjectBusy(true);
     try {
       const created = await ensureCategory(name);
+      if (!online) queueOp({ type: 'create-subject', payload: { name } });
       setNewSubjectName('');
-      setNotice(`Assunto "${created.name}" criado.`);
-    } catch {
-      setError('Não consegui criar o assunto.');
+      setNotice(online
+        ? `Assunto "${created.name}" criado.`
+        : `Assunto "${created.name}" guardado na fila offline.`);
+    } catch (err) {
+      if (isNetworkError(err)) {
+        queueOp({ type: 'create-subject', payload: { name } });
+        setNotice('Sem rede: assunto guardado na fila offline.');
+      } else setError('Não consegui criar o assunto.');
     } finally {
       setSubjectBusy(false);
     }
@@ -951,7 +1086,7 @@ export default function App() {
       setRenamingSubjectId(null);
       setNotice('Assunto renomeado.');
     } catch {
-      setError('Não consegui renomear o assunto.');
+      setError(online ? 'Não consegui renomear o assunto.' : 'Sem rede: renomear precisa de conexão.');
     } finally {
       setSubjectBusy(false);
     }
@@ -968,7 +1103,7 @@ export default function App() {
       setConfirmDeleteSubjectId(null);
       setNotice('Assunto apagado.');
     } catch {
-      setError('Não consegui apagar o assunto.');
+      setError(online ? 'Não consegui apagar o assunto.' : 'Sem rede: apagar assunto precisa de conexão.');
     } finally {
       setSubjectBusy(false);
     }
@@ -976,6 +1111,11 @@ export default function App() {
 
   function closeForm() {
     if (listeningRef.current) stopListening('descartar');
+    clearDraft();
+    setDoubts([]);
+    setReviewMode(false);
+    setDuplicatePrompt(null);
+    setConflictPrompt(null);
     setMicNotice('');
     setFormOpen(false);
     setEditingId(null);
@@ -989,18 +1129,36 @@ export default function App() {
   }
 
   async function ensureCategory(name) {
-    const existing = categories.find(
-      (c) => normalizeText(c.name) === normalizeText(name),
-    );
-    if (existing) return existing;
+    const existing = findSubject(categories, name);
+    if (existing && !String(existing.id).startsWith('local-')) return existing;
+    if (!online) {
+      // Assunto novo sem rede: entra local e a fila cria no banco
+      // junto com a ideia (save-idea carrega o nome do assunto).
+      const temp = existing || {
+        id: `local-${normalizeText(name)}`, name: name.trim(),
+        color: PALETTE[categories.length % PALETTE.length], pendingSync: true,
+      };
+      if (!existing) setCategories((prev) => [...prev, temp]);
+      return temp;
+    }
     const color = PALETTE[categories.length % PALETTE.length];
     const { data, error: err } = await supabase
       .from('categories')
       .insert({ user_id: session.user.id, name: name.trim(), color })
       .select()
       .single();
-    if (err) throw err;
-    setCategories((prev) => [...prev, data].sort((a, b) => a.name.localeCompare(b.name)));
+    if (err) {
+      // Corrida ou assunto já existente sem acento/caixa: relê e casa.
+      const { data: rows } = await supabase.from('categories').select('*');
+      const found = findSubject(rows || [], name);
+      if (found) {
+        setCategories((rows || []).sort((a, b) => a.name.localeCompare(b.name)));
+        return found;
+      }
+      throw err;
+    }
+    setCategories((prev) => [...prev.filter((c) => c.id !== `local-${normalizeText(name)}`), data]
+      .sort((a, b) => a.name.localeCompare(b.name)));
     return data;
   }
 
@@ -1049,19 +1207,44 @@ export default function App() {
     await handleSave();
   }
 
+  function finishSave(current, attemptEditingId, savedId, queued) {
+    clearSaveFailure();
+    clearDraft();
+    setPastDateDraft(null);
+    setDuplicatePrompt(null);
+    setConflictPrompt(null);
+    setDoubts([]);
+    setReviewMode(false);
+    setSavedSummary({
+      id: savedId,
+      categoryName: current.categoryName.trim(),
+      description: current.description.trim(),
+      dueDate: current.dueDate || null,
+      priority: current.priority,
+      status: attemptEditingId ? current.status : current.status,
+      queued,
+    });
+    setNotice(queued
+      ? 'Sem rede: ideia guardada na fila e sincroniza quando voltar.'
+      : attemptEditingId ? 'Ideia atualizada.' : 'Ideia salva.');
+    setDraft(emptyDraft());
+    setFreeText('');
+    setEditingId(null);
+    editingBaseRef.current = null;
+    setFieldsEdited(false);
+    setShowNewSubject(false);
+    setFormOpen(false);
+  }
+
   async function handleSave(draftOverride, opts = {}) {
     if (savingRef.current) return;
     const current = draftOverride || draft;
-    // Na repetição ("Tentar de novo"), vale o contexto da tentativa
-    // original, mesmo se a aba tiver mudado depois da falha.
     const attemptEditingId = 'editingId' in opts ? opts.editingId : editingId;
     const attemptTab = opts.tab || tab;
     if (!current.categoryName.trim() || !current.description.trim()) {
       setError('Informe o assunto e o descritivo da ideia.');
       return;
     }
-    // Data já passada: avisa sem bloquear. "Manter data" salva como está;
-    // "Mudar para hoje" ajusta e salva. Item concluído não dispara o aviso.
     const effectiveStatus = attemptEditingId ? current.status
       : (attemptTab === 'formulario' ? 'pendente' : current.status);
     if (!opts.skipPastDateCheck && current.dueDate
@@ -1072,8 +1255,19 @@ export default function App() {
       setError('');
       return;
     }
-    // A partir daqui é gravação de verdade: trava síncrona contra
-    // toque duplicado e botões em "Salvando…" até a confirmação.
+    // Duplicado provável: pergunta antes de gravar outra igual.
+    if (!opts.skipDuplicateCheck) {
+      const duplicate = findProbableDuplicate(
+        current, liveIdeas, categories, attemptEditingId,
+      );
+      if (duplicate) {
+        setDraft(current);
+        setDuplicatePrompt({ draft: current, duplicate, opts });
+        setError('');
+        setNotice('Já existe uma ideia parecida neste assunto.');
+        return;
+      }
+    }
     savingRef.current = true;
     setSaving(true);
     setSaveFailed(false);
@@ -1081,65 +1275,99 @@ export default function App() {
     lastSaveAttemptRef.current = {
       draft: current,
       opts: {
-        ...opts,
-        skipPastDateCheck: true,
-        editingId: attemptEditingId,
-        tab: attemptTab,
+        ...opts, skipPastDateCheck: true, skipDuplicateCheck: true,
+        editingId: attemptEditingId, tab: attemptTab,
       },
     };
+    const previous = attemptEditingId
+      ? ideas.find((i) => i.id === attemptEditingId) : null;
+    const row = {
+      description: current.description.trim(),
+      objective: current.objective.trim().slice(0, 80) || null,
+      due_date: current.dueDate || null,
+      due_date_suggested: Boolean(current.dueDateSuggested && current.dueDate),
+      people: current.people.split(',').map((x) => x.trim()).filter(Boolean),
+      priority: current.priority,
+      status: effectiveStatus,
+      alert: current.alert,
+      alert_days_before: Number(current.alertDaysBefore) || 0,
+    };
+    if (row.status === 'concluida'
+      && (!previous || previous.status !== 'concluida' || !previous.completed_at)) {
+      row.completed_at = new Date().toISOString();
+    } else if (row.status !== 'concluida' && previous?.status === 'concluida') {
+      row.completed_at = null;
+    }
+    // Mudou data/alerta: o alerta pedido volta a poder avisar.
+    if (schemaReady && previous
+      && (previous.due_date !== row.due_date || previous.alert !== row.alert)) {
+      row.alert_sent_at = null;
+    }
     let saved = false;
     try {
+      if (!online) throw Object.assign(new Error('offline'), { offline: true });
       const category = await ensureCategory(current.categoryName);
       const payload = {
-        user_id: session.user.id,
-        category_id: category.id,
-        description: current.description.trim(),
-        objective: current.objective.trim().slice(0, 80) || null,
-        due_date: current.dueDate || null,
-        due_date_suggested: Boolean(current.dueDateSuggested && current.dueDate),
-        people: current.people.split(',').map((p) => p.trim()).filter(Boolean),
-        priority: current.priority,
-        status: attemptEditingId ? current.status
-          : (attemptTab === 'formulario' ? 'pendente' : current.status),
-        alert: current.alert,
-        alert_days_before: Number(current.alertDaysBefore) || 0,
+        ...row, user_id: session.user.id, category_id: category.id,
       };
-      const previous = attemptEditingId
-        ? ideas.find((i) => i.id === attemptEditingId) : null;
-      if (payload.status === 'concluida'
-        && (!previous || previous.status !== 'concluida' || !previous.completed_at)) {
-        payload.completed_at = new Date().toISOString();
-      } else if (payload.status !== 'concluida' && previous?.status === 'concluida') {
-        payload.completed_at = null;
+      if (attemptEditingId) {
+        let query = supabase.from('ideas').update(payload)
+          .eq('id', attemptEditingId);
+        // Conflito: só grava se ninguém mexeu desde que abriu a edição.
+        if (editingBaseRef.current && !opts.forceOverwrite) {
+          query = query.eq('updated_at', editingBaseRef.current);
+        }
+        const { data, error: err } = await query.select();
+        if (err) throw err;
+        if (!data || data.length === 0) {
+          setConflictPrompt({ draft: current, opts });
+          setError('Esta ideia foi alterada em outra tela. Recarregue para ver a versão atual ou grave por cima.');
+          return;
+        }
+        finishSave(current, attemptEditingId, attemptEditingId, false);
+      } else {
+        const { data, error: err } = await supabase.from('ideas')
+          .insert(payload).select().single();
+        if (err) throw err;
+        finishSave(current, null, data.id, false);
       }
-      const query = attemptEditingId
-        ? supabase.from('ideas').update(payload).eq('id', attemptEditingId)
-        : supabase.from('ideas').insert(payload);
-      const { error: err } = await query;
-      if (err) throw err;
       saved = true;
-      clearSaveFailure();
-      setPastDateDraft(null);
-      setNotice(attemptEditingId ? 'Ideia atualizada.' : 'Ideia salva.');
-      setDraft(emptyDraft());
-      setFreeText('');
-      setEditingId(null);
-      setFieldsEdited(false);
-      setShowNewSubject(false);
-      setFormOpen(false);
     } catch (err) {
-      // Falhou: nada é limpo — texto livre, data e demais campos
-      // ficam intactos e o Salvar vira "Tentar de novo" no mesmo
-      // lugar (o aviso de data passada, se aberto, também fica).
-      setSaveFailed(true);
-      setError(`Não consegui salvar${err.message ? ` (${err.message})` : ''}. `
-        + 'Toque em Tentar de novo — o texto, a data e os demais campos ficaram como estavam.');
+      if (err.offline || isNetworkError(err)) {
+        // Fila offline: guarda a operação e mostra o item na lista
+        // como aguardando sincronizar. Nada se perde sem rede.
+        queueOp({
+          type: 'save-idea',
+          payload: {
+            categoryName: current.categoryName.trim(),
+            editingId: attemptEditingId,
+            row,
+          },
+        });
+        const tempId = attemptEditingId || `local-${Date.now()}`;
+        const category = findSubject(categories, current.categoryName);
+        const optimistic = {
+          id: tempId,
+          category_id: category?.id || `local-${normalizeText(current.categoryName)}`,
+          ...row,
+          created_at: previous?.created_at || new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          pendingSync: true,
+        };
+        setIdeas((prev) => (attemptEditingId
+          ? prev.map((i) => (i.id === tempId ? optimistic : i))
+          : [optimistic, ...prev]));
+        finishSave(current, attemptEditingId, tempId, true);
+        saved = false;
+      } else {
+        setSaveFailed(true);
+        setError('Não consegui salvar. Toque em Tentar de novo — '
+          + 'o texto, a data e os demais campos ficaram como estavam.');
+      }
     } finally {
       savingRef.current = false;
       setSaving(false);
     }
-    // Recarregar fora da trava: se a leitura falhar depois de gravar,
-    // não vira "Tentar de novo" (repetir duplicaria a ideia).
     if (saved) await loadData();
   }
 
@@ -1161,53 +1389,38 @@ export default function App() {
 
   async function toggleComplete(idea) {
     const done = idea.status === 'concluida';
-    const { error: err } = await supabase.from('ideas').update({
+    const ok = await mutateIdea(idea, {
       status: done ? 'pendente' : 'concluida',
       completed_at: done ? null : new Date().toISOString(),
-    }).eq('id', idea.id);
-    if (err) { setError(err.message); return; }
-    if (done) {
-      // Reabrir em um toque: aviso curto com Desfazer (restaura o
-      // estado concluído com a data fim anterior).
-      showUndo({ kind: 'reaberta', idea, prevCompletedAt: idea.completed_at });
-    } else {
-      // Concluir pelo ícone: aviso curto com Desfazer (volta ao
-      // status anterior, não só a pendente).
-      showUndo({ kind: 'concluida', idea, prevStatus: idea.status });
-    }
-    await loadData();
+    });
+    if (!ok) return;
+    showUndo(done
+      ? { kind: 'reaberta', idea, prevCompletedAt: idea.completed_at }
+      : { kind: 'concluida', idea, prevStatus: idea.status });
+    if (online) await loadData();
   }
 
-  // Selo "data sugerida" no cartão: um toque confirma a data,
-  // sem abrir a edição.
   async function confirmSuggestedDate(idea) {
-    const { error: err } = await supabase.from('ideas')
-      .update({ due_date_suggested: false }).eq('id', idea.id);
-    if (err) { setError(err.message); return; }
+    const ok = await mutateIdea(idea, { due_date_suggested: false });
+    if (!ok) return;
     setNotice(`Data confirmada · ${fmtDate(idea.due_date)}.`);
-    await loadData();
+    if (online) await loadData();
   }
 
-  // Adiar em um toque: item de hoje/atrasado passa para amanhã sem
-  // abrir a edição, com Desfazer restaurando a data anterior.
   async function postponeIdea(idea) {
     const tomorrow = addDaysISO(todayISO(), 1);
-    const { error: err } = await supabase.from('ideas')
-      .update({ due_date: tomorrow, due_date_suggested: false })
-      .eq('id', idea.id);
-    if (err) { setError(err.message); return; }
+    const patch = { due_date: tomorrow, due_date_suggested: false };
+    if (schemaReady) patch.alert_sent_at = null;
+    const ok = await mutateIdea(idea, patch);
+    if (!ok) return;
     showUndo({
       kind: 'adiada', idea,
       prevDueDate: idea.due_date,
       prevSuggested: idea.due_date_suggested,
     });
-    await loadData();
+    if (online) await loadData();
   }
 
-  // Prioridade em um toque: tocar no selo do cartão em aberto alterna
-  // baixa → média → crítica → baixa sem abrir a edição, persiste no
-  // Supabase e mostra "Prioridade: … · Desfazer" por ~7 segundos.
-  // Cartão concluído não alterna (o selo dele nem é botão).
   async function cyclePriority(idea) {
     if (idea.status === 'concluida') return;
     if (priorityUpdatingRef.current.has(idea.id)) return;
@@ -1218,20 +1431,15 @@ export default function App() {
     setPriorityUpdating(new Set(priorityUpdatingRef.current));
     setError('');
     try {
-      const { error: err } = await supabase.from('ideas')
-        .update({ priority: nextPriority }).eq('id', idea.id);
-      if (err) throw err;
-      setIdeas((prev) => prev.map(
-        (i) => (i.id === idea.id ? { ...i, priority: nextPriority } : i),
-      ));
-      showUndo({
-        kind: 'prioridade',
-        idea: { ...idea, priority: nextPriority },
-        prevPriority,
-        nextPriority,
-      });
-    } catch {
-      setError('Não consegui mudar a prioridade. Toque no selo de novo.');
+      const ok = await mutateIdea(idea, { priority: nextPriority });
+      if (ok) {
+        showUndo({
+          kind: 'prioridade',
+          idea: { ...idea, priority: nextPriority },
+          prevPriority,
+          nextPriority,
+        });
+      }
     } finally {
       priorityUpdatingRef.current.delete(idea.id);
       setPriorityUpdating(new Set(priorityUpdatingRef.current));
@@ -1241,68 +1449,125 @@ export default function App() {
   async function handleUndo() {
     if (!undo) return;
     const state = undo;
-    let err = null;
+    let ok = true;
     if (state.kind === 'concluida') {
-      ({ error: err } = await supabase.from('ideas').update({
-        status: state.prevStatus,
-        completed_at: null,
-      }).eq('id', state.idea.id));
+      ok = await mutateIdea(state.idea, {
+        status: state.prevStatus, completed_at: null,
+      });
     } else if (state.kind === 'reaberta') {
-      ({ error: err } = await supabase.from('ideas').update({
-        status: 'concluida',
-        completed_at: state.prevCompletedAt,
-      }).eq('id', state.idea.id));
+      ok = await mutateIdea(state.idea, {
+        status: 'concluida', completed_at: state.prevCompletedAt,
+      });
     } else if (state.kind === 'adiada') {
-      ({ error: err } = await supabase.from('ideas').update({
+      ok = await mutateIdea(state.idea, {
         due_date: state.prevDueDate,
         due_date_suggested: state.prevSuggested,
-      }).eq('id', state.idea.id));
+      });
     } else if (state.kind === 'prioridade') {
-      ({ error: err } = await supabase.from('ideas').update({
-        priority: state.prevPriority,
-      }).eq('id', state.idea.id));
+      ok = await mutateIdea(state.idea, { priority: state.prevPriority });
     } else {
-      // Restaura o registro apagado com o mesmo id e as mesmas datas.
-      const idea = state.idea;
-      ({ error: err } = await supabase.from('ideas').insert({
-        id: idea.id,
-        user_id: session.user.id,
-        category_id: idea.category_id,
-        description: idea.description,
-        objective: idea.objective,
-        due_date: idea.due_date,
-        due_date_suggested: idea.due_date_suggested,
-        people: idea.people || [],
-        priority: idea.priority,
-        status: idea.status,
-        alert: idea.alert,
-        alert_days_before: idea.alert_days_before,
-        completed_at: idea.completed_at,
-        created_at: idea.created_at,
-      }));
+      ok = await restoreIdea(state.idea);
     }
-    if (err) {
-      // Mantém o aviso para tentar de novo.
+    if (!ok) {
       showUndo(state);
       setError('Não consegui desfazer. Toque em Desfazer de novo.');
       return;
     }
     dismissUndo();
-    if (state.kind === 'prioridade') {
-      setIdeas((prev) => prev.map(
-        (i) => (i.id === state.idea.id ? { ...i, priority: state.prevPriority } : i),
-      ));
-      setNotice(`Prioridade: ${PRIORITIES[state.prevPriority].label.toLowerCase()}.`);
-      return;
-    }
     setNotice(state.kind === 'concluida' ? 'Conclusão desfeita.'
       : state.kind === 'reaberta' ? 'Reabertura desfeita.'
-        : state.kind === 'adiada' ? 'Adiamento desfeito.' : 'Ideia restaurada.');
-    await loadData();
+        : state.kind === 'adiada' ? 'Adiamento desfeito.'
+          : state.kind === 'prioridade'
+            ? `Prioridade: ${PRIORITIES[state.prevPriority].label.toLowerCase()}.`
+            : 'Ideia restaurada.');
+    if (online) await loadData();
+  }
+
+  // Lixeira de 30 dias: apagar marca deleted_at (ou guarda local
+  // enquanto o schema novo não rodou) e dá para restaurar.
+  async function trashIdea(idea) {
+    const deletedAt = new Date().toISOString();
+    setIdeas((prev) => prev.map(
+      (i) => (i.id === idea.id ? { ...i, deleted_at: deletedAt } : i),
+    ));
+    if (!online) {
+      queueOp({ type: 'trash-idea', payload: { id: idea.id, deletedAt } });
+      return true;
+    }
+    if (schemaReady) {
+      const { error: err } = await supabase.from('ideas')
+        .update({ deleted_at: deletedAt }).eq('id', idea.id);
+      if (!err) return true;
+      if (isNetworkError(err)) {
+        queueOp({ type: 'trash-idea', payload: { id: idea.id, deletedAt } });
+        return true;
+      }
+      setError('Não consegui apagar. Tente de novo.');
+      return false;
+    }
+    // Schema antigo: apaga no banco e guarda cópia local por 30 dias.
+    const { error: err } = await supabase.from('ideas')
+      .delete().eq('id', idea.id);
+    if (err) {
+      if (isNetworkError(err)) {
+        queueOp({ type: 'trash-idea', payload: { id: idea.id, deletedAt } });
+        return true;
+      }
+      setError('Não consegui apagar. Tente de novo.');
+      return false;
+    }
+    setLocalTrash(addLocalTrash({ ...idea, deleted_at: deletedAt }));
+    setIdeas((prev) => prev.filter((i) => i.id !== idea.id));
+    return true;
+  }
+
+  async function restoreIdea(idea) {
+    setIdeas((prev) => {
+      const exists = prev.some((i) => i.id === idea.id);
+      const restored = { ...idea, deleted_at: null };
+      return exists
+        ? prev.map((i) => (i.id === idea.id ? restored : i))
+        : [restored, ...prev];
+    });
+    if (!online) {
+      queueOp({ type: 'restore-idea', payload: { idea } });
+      return true;
+    }
+    try {
+      await applyQueueOp({ type: 'restore-idea', payload: { idea } });
+      return true;
+    } catch (err) {
+      if (isNetworkError(err)) {
+        queueOp({ type: 'restore-idea', payload: { idea } });
+        return true;
+      }
+      setError('Não consegui restaurar. Tente de novo.');
+      return false;
+    }
+  }
+
+  async function deleteForever(idea) {
+    if (!online) {
+      setError('Sem rede: apagar de vez precisa de conexão.');
+      return;
+    }
+    const { error: err } = await supabase.from('ideas')
+      .delete().eq('id', idea.id);
+    if (err && schemaReady) {
+      setError('Não consegui apagar de vez. Tente de novo.');
+      return;
+    }
+    removeLocalTrash(idea.id);
+    setLocalTrash(loadLocalTrash());
+    setIdeas((prev) => prev.filter((i) => i.id !== idea.id));
+    setNotice('Ideia apagada de vez.');
   }
 
   function startEdit(idea) {
     setEditingId(idea.id);
+    editingBaseRef.current = idea.updated_at || null;
+    setDoubts([]);
+    setReviewMode(false);
     setTab('formulario');
     setFreeText('');
     setFieldsEdited(false);
@@ -1328,11 +1593,10 @@ export default function App() {
   }
 
   async function handleDelete(idea) {
-    const { error: err } = await supabase.from('ideas').delete().eq('id', idea.id);
-    if (err) { setError(err.message); return; }
-    // Confirmado na action sheet; Desfazer por ~7s continua valendo.
+    const ok = await trashIdea(idea);
+    if (!ok) return;
     showUndo({ kind: 'apagada', idea });
-    await loadData();
+    if (online && schemaReady) await loadData();
   }
 
   function openDeleteSheet(idea, trigger) {
@@ -1358,6 +1622,80 @@ export default function App() {
     return () => document.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deleteTarget]);
+
+  const trash = useMemo(() => {
+    const fromDb = trashItems(ideas);
+    const ids = new Set(fromDb.map((i) => i.id));
+    return [...fromDb, ...localTrash.filter((i) => !ids.has(i.id))];
+  }, [ideas, localTrash]);
+
+  function exportBackup() {
+    const backup = buildBackup(categories, ideas);
+    const blob = new Blob([JSON.stringify(backup, null, 2)],
+      { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `agenda-de-ideias-backup-${todayISO()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotice(`Backup exportado: ${backup.categories.length} assuntos e ${backup.ideas.length} ideias.`);
+  }
+
+  async function handleImportFile(file) {
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      const validated = validateBackup(data);
+      if (!validated.ok) {
+        setError(validated.errors[0] || 'Arquivo inválido.');
+        return;
+      }
+      const plan = planImport(validated, categories, ideas);
+      setImportPlan({ ...plan, warnings: validated.errors });
+      setError('');
+    } catch {
+      setError('Não consegui ler esse arquivo. Confira se é o backup JSON da Agenda.');
+    }
+  }
+
+  async function confirmImport() {
+    if (!importPlan || dataBusy) return;
+    if (!online) {
+      setError('Sem rede: importar precisa de conexão.');
+      return;
+    }
+    setDataBusy(true);
+    try {
+      let created = 0;
+      for (const idea of importPlan.newIdeas) {
+        const category = await ensureCategory(idea.categoryName);
+        const { error: err } = await supabase.from('ideas').insert({
+          user_id: session.user.id,
+          category_id: category.id,
+          description: idea.description,
+          objective: idea.objective,
+          due_date: idea.dueDate,
+          due_date_suggested: idea.dueDateSuggested,
+          people: idea.people,
+          priority: idea.priority,
+          status: idea.status,
+          alert: idea.alert,
+          alert_days_before: idea.alertDaysBefore,
+          completed_at: idea.completedAt,
+        });
+        if (err) throw err;
+        created += 1;
+      }
+      setImportPlan(null);
+      setNotice(`Importação concluída: ${created} ideia(s) nova(s), ${importPlan.skipped} já existia(m). Nada foi apagado.`);
+      await loadData();
+    } catch {
+      setError('A importação parou no meio. O que entrou ficou; importar de novo não duplica.');
+    } finally {
+      setDataBusy(false);
+    }
+  }
 
   const headerDate = new Date().toLocaleDateString('pt-BR', {
     weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
@@ -1387,6 +1725,11 @@ export default function App() {
             <span className="by-justin">By Justin</span>
           </div>
           <h1>Agenda de Ideias</h1>
+          {sessionExpired && (
+            <p className="notice" role="status">
+              Sua sessão expirou. Entre de novo: rascunho, filtros e posição ficaram guardados.
+            </p>
+          )}
           <label>E-mail
             <input type="email" value={email} required autoComplete="email"
               onChange={(e) => setEmail(e.target.value)} />
@@ -1402,17 +1745,14 @@ export default function App() {
     );
   }
 
-  const alertDue = (idea) => idea.alert && idea.status !== 'concluida' && idea.due_date
-    && addDaysISO(idea.due_date, -idea.alert_days_before) <= todayISO();
-
   const statusLocked = !editingId && tab === 'formulario';
   const shownStatus = statusLocked ? 'pendente' : draft.status;
   const showSubjectInput = showNewSubject || categories.length === 0
     || (Boolean(draft.categoryName.trim()) && !subjectIsKnown(draft.categoryName));
 
   const subjectField = (
-      <div className="field wide subject-field">
-        <span className="field-label">Assunto</span>
+      <div className={`field wide subject-field${doubts.includes('categoryName') ? ' doubt' : ''}`}>
+        <span className="field-label">Assunto{doubts.includes('categoryName') && <span className="doubt-tag">conferir</span>}</span>
         <div className="subject-row">
           {categories.map((c) => (
             <button key={c.id} type="button"
@@ -1448,235 +1788,15 @@ export default function App() {
       </div>
   );
 
-  const renderDraftFields = (includeSubject = true) => (
-    <div className="fields">
-      {includeSubject && subjectField}
-      <label className="wide">Ideia
-        <textarea ref={descriptionRef} rows={5} value={draft.description} placeholder="Descritivo da ideia"
-          onChange={(e) => updateDraft({ description: e.target.value })} />
-      </label>
-      <label>Objetivo
-        <input value={draft.objective} maxLength={80}
-          onChange={(e) => updateDraft({ objective: e.target.value })} />
-      </label>
-      <label>Pessoas
-        <input value={draft.people}
-          onChange={(e) => updateDraft({ people: e.target.value })} />
-      </label>
-      <div className="compact-row wide">
-        <label className="date-field">Data
-          <input type="date" className="date-input" value={draft.dueDate || ''}
-            onChange={(e) => updateDraft({ dueDate: e.target.value, dueDateSuggested: false })} />
-        </label>
-        <div className="date-chips" role="group" aria-label="Datas rápidas">
-          {[['Hoje', 0], ['Amanhã', 1], ['+7 dias', 7]].map(([label, offset]) => {
-            const target = addDaysISO(todayISO(), offset);
-            const active = draft.dueDate === target && !draft.dueDateSuggested;
-            return (
-              <button key={label} type="button" aria-pressed={active}
-                title={active ? `Limpar data (${label.toLowerCase()})` : `Data: ${label.toLowerCase()}`}
-                aria-label={active ? `Limpar data ${label.toLowerCase()}` : `Definir data para ${label.toLowerCase()}`}
-                className={active ? 'chip-btn date-chip active' : 'chip-btn date-chip'}
-                onClick={() => updateDraft(active
-                  ? { dueDate: '', dueDateSuggested: false }
-                  : { dueDate: target, dueDateSuggested: false })}>
-                {label}
-              </button>
-            );
-          })}
-        </div>
-        <div className="icon-group">
-          <span className="field-label">Prioridade</span>
-          <div className="btn-row segmented">
-            {Object.entries(PRIORITIES).map(([value, meta]) => (
-              <button key={value} type="button"
-                title={`Prioridade: ${meta.label}`}
-                aria-label={`Prioridade: ${meta.label}`}
-                aria-pressed={draft.priority === value}
-                className={draft.priority === value ? 'icon-btn choice-btn active' : 'icon-btn choice-btn'}
-                style={{ color: draft.priority === value
-                  ? meta.iconColor
-                  : meta.iconColorIdle }}
-                onClick={() => updateDraft({ priority: value })}>
-                <PriorityIcon bars={meta.bars} size={20} />
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-      <div className="compact-row wide">
-        <div className="icon-group">
-          <span className="field-label">Status</span>
-          <div className="btn-row segmented">
-            {Object.entries(STATUSES).map(([value, meta]) => (
-              <button key={value} type="button" disabled={statusLocked}
-                title={`Status: ${meta.label}`}
-                aria-label={`Status: ${meta.label}`}
-                aria-pressed={shownStatus === value}
-                className={shownStatus === value ? 'icon-btn choice-btn active' : 'icon-btn choice-btn'}
-                style={shownStatus === value
-                  ? { color: meta.color }
-                  : undefined}
-                onClick={() => updateDraft({ status: value })}>
-                <Icon d={STATUS_ICONS[value]} />
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className="icon-group">
-          <span className="field-label">Alerta</span>
-          <div className="btn-row alert-row">
-            <button type="button"
-              title={draft.alert ? 'Alerta ligado' : 'Alerta desligado'}
-              aria-label={draft.alert ? 'Desligar alerta' : 'Ligar alerta'}
-              aria-pressed={draft.alert}
-              className={draft.alert ? 'icon-btn choice-btn active' : 'icon-btn choice-btn'}
-              onClick={() => updateDraft({ alert: !draft.alert })}>
-              <Icon d={ICONS.bell} />
-            </button>
-            {draft.alert && (
-              <>
-                <input type="number" min="0" max="30" value={draft.alertDaysBefore}
-                  className="days" aria-label="Dias antes do alerta"
-                  onChange={(e) => updateDraft({ alertDaysBefore: e.target.value })} />
-                <span className="days-label">d antes</span>
-              </>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
+  const renderIdea = (idea) => (
+    <IdeaCard key={idea.id} idea={idea} categories={categories}
+      catById={catById} priorityUpdating={priorityUpdating}
+      highlighted={highlightId === idea.id}
+      onToggleComplete={toggleComplete} onEdit={startEdit}
+      onDelete={openDeleteSheet} onCyclePriority={cyclePriority}
+      onConfirmSuggestedDate={confirmSuggestedDate}
+      onPostpone={postponeIdea} />
   );
-
-  const renderIdea = (idea) => {
-    const cat = catById[idea.category_id];
-    const color = categoryColor(cat, categories);
-    const done = idea.status === 'concluida';
-    const nextPriority = PRIORITY_CYCLE[idea.priority];
-    const peopleLabel = peopleChipLabel(idea.people);
-    return (
-  <article key={idea.id}
-    className={`idea-card${done ? ' done' : ''}${alertDue(idea) ? ' alert-due' : ''}`}
-    style={{ borderLeftColor: color }}>
-    {/* Só Concluir à esquerda, círculo estilo checklist (44×44):
-        vazado e neutro em item aberto, verde só no concluído. */}
-    <button title={done ? 'Reabrir' : 'Concluir'}
-      aria-label={`${done ? 'Reabrir' : 'Concluir'} ideia: ${idea.description}`}
-      className={done ? 'conclude-btn done' : 'conclude-btn'}
-      onClick={() => toggleComplete(idea)}>
-      <span className="conclude-circle">
-        {done && <Icon d={ICONS.check} size={15} />}
-      </span>
-    </button>
-    <div className="card-body">
-      <div className="card-head">
-        <p className="description">{idea.description}</p>
-        {/* Editar/Excluir separados do Concluir, no canto superior
-            direito, 44×44 cada; Excluir cinza visível, vermelho
-            no toque/foco (iPhone não tem hover). */}
-        <div className="card-top-actions">
-          <button title="Editar" aria-label={`Editar ideia: ${idea.description}`} className="mini-btn"
-            onClick={() => startEdit(idea)}>
-            <Icon d={ICONS.pencil} size={17} />
-          </button>
-          <button title="Apagar" aria-label={`Apagar ideia: ${idea.description}`} className="mini-btn danger"
-            onClick={(e) => openDeleteSheet(idea, e.currentTarget)}>
-            <Icon d={ICONS.trash} size={17} />
-          </button>
-        </div>
-      </div>
-      <div className="meta">
-        <span className="tag tag-neutral">
-          <span className="dot" style={{ background: color }} />
-          {cat?.name || 'Sem assunto'}
-        </span>
-        {done ? (
-          <span className="tag" style={{
-            background: PRIORITIES[idea.priority].bg,
-            color: PRIORITIES[idea.priority].color,
-            border: `1px solid ${PRIORITIES[idea.priority].border}`,
-          }}>
-            <PriorityIcon bars={PRIORITIES[idea.priority].bars} size={12} />
-            {PRIORITIES[idea.priority].label}
-          </span>
-        ) : (
-          <button type="button" className="tag priority-btn"
-            style={{
-              background: PRIORITIES[idea.priority].bg,
-              color: PRIORITIES[idea.priority].color,
-              border: `1px solid ${PRIORITIES[idea.priority].border}`,
-            }}
-            disabled={priorityUpdating.has(idea.id)}
-            title={`Prioridade ${PRIORITIES[idea.priority].label} — tocar para ${PRIORITIES[nextPriority].label}`}
-            aria-label={`Mudar prioridade de ${PRIORITIES[idea.priority].label} para ${PRIORITIES[nextPriority].label}: ${idea.description}`}
-            onClick={() => cyclePriority(idea)}>
-            <PriorityIcon bars={PRIORITIES[idea.priority].bars} size={12} />
-            {PRIORITIES[idea.priority].label}
-          </button>
-        )}
-        <span className="tag tag-neutral">{STATUSES[idea.status].label}</span>
-        {idea.due_date && (
-          <span className="meta-text">
-            {fmtDate(idea.due_date)}
-          </span>
-        )}
-        {idea.due_date && !done && (() => {
-          const rel = relativeDueLabel(idea.due_date);
-          return rel ? (
-            <span className={`relative-due${rel.overdue ? ' overdue' : ''}`}>
-              {rel.text}
-            </span>
-          ) : null;
-        })()}
-        {idea.due_date && idea.due_date_suggested && !done && (
-          <button type="button" className="suggested-badge"
-            title="Confirmar esta data"
-            aria-label={`Confirmar data sugerida ${fmtDate(idea.due_date)}: ${idea.description}`}
-            onClick={() => confirmSuggestedDate(idea)}>
-            <Icon d={ICONS.check} size={11} />
-            data sugerida · confirmar
-          </button>
-        )}
-        {!done && idea.due_date && idea.due_date <= todayISO() && (
-          <button type="button" className="postpone-btn"
-            title="Adiar para amanhã"
-            aria-label={`Adiar para amanhã: ${idea.description}`}
-            onClick={() => postponeIdea(idea)}>
-            <Icon d={ICONS.clock} size={11} />
-            adiar para amanhã
-          </button>
-        )}
-        {peopleLabel && (
-          <span className="people-chip" title={(idea.people || []).join(', ')}>
-            {peopleLabel}
-          </span>
-        )}
-        {(() => {
-          const badge = alertBadge(idea);
-          return badge ? (
-            <span className={`alert-badge${badge.sent ? ' sent' : ''}${alertDue(idea) && !badge.sent ? ' due' : ''}`}
-              title={badge.sent ? 'Alerta já enviado' : `Alerta em ${badge.text.slice(7)}`}>
-              <Icon d={ICONS.bell} size={11} /> {badge.text}
-            </span>
-          ) : null;
-        })()}
-        {done && (
-          <button type="button" className="reopen-btn"
-            title="Reabrir"
-            aria-label={`Reabrir ideia: ${idea.description}`}
-            onClick={() => toggleComplete(idea)}>
-            <Icon d={ICONS.reopen} size={11} />
-            reabrir
-          </button>
-        )}
-        {done && idea.completed_at && (
-          <span className="meta-text">fim {fmtDate(idea.completed_at)}</span>
-        )}
-      </div>
-    </div>
-  </article>
-);
-  };
 
   return (
     <div className="page">
@@ -1692,30 +1812,80 @@ export default function App() {
         <h1>Agenda de Ideias</h1>
         <div className="counters">
           <span><strong>{counters.open}</strong> em aberto</span>
-          {counters.critical > 0 && (
-            <span className="counter-critical">
-              <strong>{counters.critical}</strong> críticas
-            </span>
-          )}
           {counters.next7 > 0 && (
             <span><strong>{counters.next7}</strong> em 7 dias</span>
           )}
           <span className="counter-muted">
             <strong>{counters.done}</strong> concluídas
           </span>
-          {counters.dueSoon > 0 && (
-            <button type="button"
-              className={dueSoonOnly ? 'due-soon-badge active' : 'due-soon-badge'}
-              aria-pressed={dueSoonOnly}
-              aria-label={dueSoonOnly
-                ? 'Limpar filtro de hoje e atrasadas'
-                : `Filtrar ${counters.dueSoon} ideia(s) de hoje ou atrasadas`}
-              onClick={() => setDueSoonOnly((v) => !v)}>
-              hoje/atrasadas: <strong>{counters.dueSoon}</strong>
+        </div>
+        <div className="quick-views" role="group" aria-label="Visões rápidas">
+          {[['hoje', 'Hoje', counters.hoje],
+            ['atrasadas', 'Atrasadas', counters.atrasadas],
+            ['criticas', 'Críticas', counters.criticas]].map(([view, label, count]) => (
+            <button key={view} type="button"
+              className={quickView === view ? 'quick-view active' : 'quick-view'}
+              aria-pressed={quickView === view}
+              aria-label={quickView === view
+                ? `Limpar visão ${label.toLowerCase()}`
+                : `Ver ${count} ideia(s): ${label.toLowerCase()}`}
+              onClick={() => setQuickView(quickView === view ? null : view)}>
+              {label} <strong>{count}</strong>
             </button>
-          )}
+          ))}
         </div>
       </header>
+
+      {!online && (
+        <div className="offline-banner" role="status">
+          Sem rede. Você pode registrar e mexer: fica na fila e sincroniza quando voltar.
+        </div>
+      )}
+      {queue.length > 0 && (
+        <div className="queue-banner" role="status">
+          <span>{queue.length} alteração(ões) aguardando sincronizar.</span>
+          <button type="button" className="secondary" disabled={!online}
+            onClick={() => syncQueueRef.current()}>
+            Sincronizar agora
+          </button>
+        </div>
+      )}
+      {schemaReady === false && (
+        <div className="schema-banner" role="status">
+          Atualização do banco pendente: rode o supabase/schema.sql novo no painel
+          para ativar lixeira no banco, alerta enviado real e assunto único.
+          Enquanto isso, a lixeira fica guardada neste aparelho.
+        </div>
+      )}
+      {savedSummary && !formOpen && (
+        <div className="saved-summary" role="status">
+          <span>
+            <strong>{savedSummary.queued ? 'Guardado na fila' : 'Salvo'}:</strong>{' '}
+            {savedSummary.categoryName} · {savedSummary.description}
+            {savedSummary.dueDate ? ` · ${fmtDate(savedSummary.dueDate)}` : ''}
+            {' · '}{PRIORITIES[savedSummary.priority].label}
+            {' · '}{STATUSES[savedSummary.status].label}
+          </span>
+          <button type="button" className="secondary"
+            onClick={() => {
+              setHighlightId(savedSummary.id);
+              setQuickView(null);
+              setCategoryFilter(null);
+              setSearch('');
+              setStatusFilter(savedSummary.status === 'concluida' ? 'todas' : 'aberto');
+              requestAnimationFrame(() => document
+                .getElementById(`idea-${savedSummary.id}`)
+                ?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+            }}>
+            Ver item
+          </button>
+          <button type="button" className="mini-btn" title="Fechar"
+            aria-label="Fechar confirmação"
+            onClick={() => setSavedSummary(null)}>
+            <Icon d={ICONS.x} size={14} />
+          </button>
+        </div>
+      )}
 
       {formOpen && (
         <section className="panel">
@@ -1779,6 +1949,51 @@ export default function App() {
               </button>
             </div>
           )}
+          {duplicatePrompt && (
+            <div className="past-date-prompt" role="alert">
+              <span>
+                Já existe: “{duplicatePrompt.duplicate.description}”
+                {duplicatePrompt.duplicate.due_date
+                  ? ` (${fmtDate(duplicatePrompt.duplicate.due_date)})` : ''}. Salvar outra igual?
+              </span>
+              <button type="button" className="secondary" disabled={saving}
+                onClick={() => {
+                  const { draft: d, opts } = duplicatePrompt;
+                  setDuplicatePrompt(null);
+                  handleSave(d, { ...opts, skipDuplicateCheck: true, skipPastDateCheck: true });
+                }}>
+                Salvar mesmo assim
+              </button>
+              <button type="button" className="secondary"
+                onClick={() => setDuplicatePrompt(null)}>
+                Não salvar
+              </button>
+            </div>
+          )}
+          {conflictPrompt && (
+            <div className="past-date-prompt" role="alert">
+              <span>Alterada em outra tela enquanto você editava.</span>
+              <button type="button" className="secondary"
+                onClick={async () => {
+                  setConflictPrompt(null);
+                  closeForm();
+                  await loadData();
+                }}>
+                Recarregar lista
+              </button>
+              <button type="button" className="secondary" disabled={saving}
+                onClick={() => {
+                  const { draft: d, opts } = conflictPrompt;
+                  setConflictPrompt(null);
+                  handleSave(d, {
+                    ...opts, forceOverwrite: true,
+                    skipDuplicateCheck: true, skipPastDateCheck: true,
+                  });
+                }}>
+                Gravar por cima
+              </button>
+            </div>
+          )}
           {tab === 'texto' && (
             <>
               {/* Assuntos antes do campo de ditar: no iPhone o teclado
@@ -1798,7 +2013,10 @@ export default function App() {
                     setPastDateDraft(null);
                   }} />
                 <button type="button"
-                  className={listening ? 'mic-btn listening' : 'mic-btn'}
+                  className={listening ? `mic-btn listening ${micPhase}` : 'mic-btn'}
+                  style={listening && silenceLeft !== null ? {
+                    background: `conic-gradient(#ff3b30 ${silenceLeft * 360}deg, #7f1d1d 0deg)`,
+                  } : undefined}
                   title={listening ? 'Parar gravação' : 'Gravar pelo microfone'}
                   aria-label={listening
                     ? 'Ouvindo. Toque para parar a gravação'
@@ -1809,9 +2027,19 @@ export default function App() {
                 </button>
               </div>
               <p className="mic-status" role="status" aria-live="polite">
-                {listening
-                  ? 'Ouvindo… dite a ideia e diga "pronto" para revisar.'
-                  : micNotice}
+                {listening ? (
+                  <>
+                    <span className="mic-level" aria-hidden="true">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <span key={n} className={micLevel >= n ? 'on' : ''}
+                          style={{ height: `${4 + n * 3}px` }} />
+                      ))}
+                    </span>
+                    {micPhase === 'quase'
+                      ? 'Quase lá…'
+                      : 'Gravando… dite a ideia e diga "pronto" para revisar.'}
+                  </>
+                ) : micNotice}
               </p>
               {!listening && micNotice && (
                 <button type="button" className="link mic-fallback"
@@ -1821,7 +2049,11 @@ export default function App() {
               )}
             </>
           )}
-          {renderDraftFields(tab !== 'texto')}
+          <DraftFields includeSubject={tab !== 'texto'}
+            subjectField={subjectField} draft={draft}
+            updateDraft={updateDraft} doubts={doubts}
+            descriptionRef={descriptionRef}
+            statusLocked={statusLocked} shownStatus={shownStatus} />
         </fieldset>
         </section>
       )}
@@ -1841,9 +2073,24 @@ export default function App() {
       <>
       <section className="toolbar">
         <div className="search-row">
-          <input className="search" type="search" placeholder="Buscar ideia, assunto, pessoa..."
-            aria-label="Buscar ideia, assunto ou pessoa"
-            value={search} onChange={(e) => setSearch(e.target.value)} />
+          <div className="search-pill">
+            <Icon d={ICONS.search} size={16} />
+            <input className="search" type="search" placeholder="Buscar"
+              aria-label="Buscar ideia, assunto ou pessoa"
+              value={search} onChange={(e) => setSearch(e.target.value)} />
+            {search && (
+              <button type="button" className="search-clear"
+                title="Limpar busca" aria-label="Limpar busca"
+                onClick={() => setSearch('')}>
+                <Icon d={ICONS.x} size={14} />
+              </button>
+            )}
+          </div>
+          {search.trim() && (
+            <span className="search-count" role="status">
+              {visibleIdeas.length} resultado(s)
+            </span>
+          )}
         </div>
         <div className="controls-row">
           <div className="control-group">
@@ -1887,7 +2134,7 @@ export default function App() {
             <span className="subjects-empty">Nenhum assunto ainda</span>
           )}
           {categories.map((c) => {
-            const openCount = ideas.filter(
+            const openCount = liveIdeas.filter(
               (i) => i.category_id === c.id && i.status !== 'concluida',
             ).length;
             const selected = categoryFilter === c.id;
@@ -1961,10 +2208,10 @@ export default function App() {
             ) : (
               <ul className="subjects-list">
                 {categories.map((c) => {
-                  const openCount = ideas.filter(
+                  const openCount = liveIdeas.filter(
                     (i) => i.category_id === c.id && i.status !== 'concluida',
                   ).length;
-                  const totalCount = ideas.filter(
+                  const totalCount = liveIdeas.filter(
                     (i) => i.category_id === c.id,
                   ).length;
                   if (renamingSubjectId === c.id) {
@@ -2033,17 +2280,62 @@ export default function App() {
         )}
       </section>
 
+      <DataSection trash={trash} catById={catById}
+        exportBackup={exportBackup} handleImportFile={handleImportFile}
+        importPlan={importPlan} confirmImport={confirmImport}
+        setImportPlan={setImportPlan} dataBusy={dataBusy}
+        showTrash={showTrash} setShowTrash={setShowTrash}
+        restoreIdea={restoreIdea} deleteForever={deleteForever}
+        online={online} loadData={loadData} setNotice={setNotice} />
+
       <h2 className="list-title">
         Ideias <span className="list-count">({visibleIdeas.length})</span>
       </h2>
-      {loading ? <p>Carregando ideias...</p> : sections.length === 0 ? (
-        <p className="empty">Nenhuma ideia aqui ainda.</p>
-      ) : sections.map((section) => (
-        <section key={section.title} className="group">
-          <h2>{section.title}</h2>
-          {section.items.map(renderIdea)}
-        </section>
-      ))}
+      {loading && liveIdeas.length === 0 ? <p>Carregando ideias...</p>
+        : sections.length === 0 && completedVisible.length === 0 ? (
+          <div className="empty-state" role="status">
+            <p>
+              {search.trim()
+                ? `Nada encontrado para “${search.trim()}”.`
+                : quickView
+                  ? 'Nenhuma ideia nesta visão rápida.'
+                  : categoryFilter
+                    ? 'Nenhuma ideia neste assunto com os filtros atuais.'
+                    : statusFilter === 'concluidas'
+                      ? 'Nenhuma ideia concluída ainda.'
+                      : liveIdeas.length === 0
+                        ? 'Nenhuma ideia ainda. Toque em Nova ideia e dite a primeira.'
+                        : 'Nenhuma ideia com os filtros atuais.'}
+            </p>
+            {(search.trim() || quickView || categoryFilter
+              || statusFilter !== 'aberto') && (
+              <button type="button" className="secondary"
+                onClick={() => {
+                  setSearch('');
+                  setQuickView(null);
+                  setCategoryFilter(null);
+                  setStatusFilter('aberto');
+                }}>
+                Limpar busca e filtros
+              </button>
+            )}
+          </div>
+        ) : sections.map((section) => (
+          <section key={section.title} className="group">
+            <h2 className="group-head">
+              {groupBy === 'assunto' && (
+                <span className="dot" style={{
+                  background: categoryColor(
+                    categories.find((c) => c.name === section.title), categories,
+                  ),
+                }} />
+              )}
+              <span>{section.title}</span>
+              <span className="group-count">{section.items.length}</span>
+            </h2>
+            {section.items.map(renderIdea)}
+          </section>
+        ))}
       {completedVisible.length > 0 && (
         <section className="group done-group">
           <button type="button" className="done-toggle"

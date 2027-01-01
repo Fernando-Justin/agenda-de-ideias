@@ -1,4 +1,4 @@
--- Agenda de Ideias — migração atualizada em 27/12/2026 (5 assuntos, 13 ideias: 3 em aberto, 10 concluídas)
+-- Agenda de Ideias — migração conferida em 31/12/2026 (rodar depois do schema.sql novo) (5 assuntos, 13 ideias: 3 em aberto, 10 concluídas)
 -- Conferido no aplicativo em 27/12/2026: em aberto Franca 07/01/2027 (Trabalho, com Lucas),
 -- 'Comprar ração para gato' (Casa) e 'Olá, tudo bem, gostaria de falar, tudo pronto aqui'
 -- (Conversa), ambas criadas em 26/12/2026 com data sugerida 02/01/2027;

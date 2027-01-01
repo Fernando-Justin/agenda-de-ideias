@@ -125,3 +125,32 @@ agenda-de-ideias-vercel/
   destacados na lista. Não há envio de e-mail/push.
 - A interpretação do texto livre roda no navegador e é simples de
   propósito — por isso sempre há revisão dos campos antes de salvar.
+
+## Atualização de 31/12/2026 — 32 ajustes
+
+Ordem para o Fernando atualizar (um passo de cada vez):
+
+1. **Banco:** no SQL Editor do Supabase, rode o `supabase/schema.sql`
+   inteiro de novo. Ele é idempotente e acrescenta lixeira
+   (`deleted_at`), alerta enviado real (`alert_sent_at`), assunto
+   único sem acento/caixa e realtime. Sem rodar, o app avisa em
+   português e a lixeira fica guardada no aparelho.
+2. **Conferir RLS (opcional):** rode `supabase/verificar-rls.sql`
+   (só leitura) e, se quiser, `node tests/rls-check.mjs` com a
+   chave anon pública nas variáveis. Nunca use a service_role.
+3. **Publicar:** conteúdo do ZIP na raiz do repositório
+   (`package.json` na raiz), confira o `git status` (parar se
+   aparecer `.env`, `node_modules` ou `dist`), commit e push.
+   A Vercel publica sozinha.
+4. **Instalar no iPhone:** abra o site no Safari, Compartilhar →
+   Adicionar à Tela de Início. Abre em tela cheia e sem rede.
+5. **Provar a voz:** dite uma ideia terminando com "pronto" e
+   pause; a revisão deve abrir sem o gatilho no texto.
+
+Novidades: rascunho preservado, fila offline, cache da última
+lista, sincronização entre telas, proteção contra sobrescrever e
+duplicado, lixeira de 30 dias, backup JSON exportar/importar,
+confirmação com os campos, estado de gravação iOS, revisão que
+destaca a dúvida, correção por voz na revisão, visões Hoje/
+Atrasadas/Críticas, busca iOS, modo escuro, Dynamic Type e
+acessibilidade completa. Testes: `npm test`.
