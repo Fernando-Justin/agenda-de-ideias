@@ -1,8 +1,10 @@
-// Cartão de ideia: concluir à esquerda, editar/apagar no canto
-// superior direito, selos tocáveis de 44pt, mini-calendário de
-// prazo e concluída legível sem opacidade global.
+// Cartão enxuto (clean extremo): concluir à esquerda, descrição
+// protagonista, UMA linha de meta — assunto (quando não agrupado/
+// filtrado), prioridade em barras + rótulo, prazo relativo curto,
+// status só se não for Pendente, alerta/pessoas só quando existem.
+// Selos tocáveis com min-height real de 44px, sem área invisível.
 import { PRIORITIES, PRIORITY_CYCLE, STATUSES, categoryColor } from '../lib/constants.js';
-import { alertBadge, alertIsDue, fmtDate, miniCalendar, relativeDueLabel, todayISO } from '../lib/dates.js';
+import { alertBadge, alertIsDue, fmtDate, fmtDateShort, relativeDueLabel, todayISO } from '../lib/dates.js';
 import { ICONS, Icon, PriorityIcon } from './icons.jsx';
 
 function peopleChipLabel(people) {
@@ -13,7 +15,7 @@ function peopleChipLabel(people) {
 }
 
 export function IdeaCard({
-  idea, categories, catById, priorityUpdating, highlighted,
+  idea, categories, catById, priorityUpdating, highlighted, hideSubject,
   onToggleComplete, onEdit, onDelete, onCyclePriority,
   onConfirmSuggestedDate, onPostpone,
 }) {
@@ -23,7 +25,6 @@ export function IdeaCard({
   const nextPriority = PRIORITY_CYCLE[idea.priority];
   const peopleLabel = peopleChipLabel(idea.people);
   const rel = idea.due_date && !done ? relativeDueLabel(idea.due_date) : null;
-  const mini = idea.due_date ? miniCalendar(idea.due_date) : null;
   const badge = alertBadge(idea);
   const due = alertIsDue(idea);
 
@@ -56,10 +57,12 @@ export function IdeaCard({
           </div>
         </div>
         <div className="meta">
-          <span className="tag tag-neutral">
-            <span className="dot" style={{ background: color }} />
-            {cat?.name || 'Sem assunto'}
-          </span>
+          {!hideSubject && (
+            <span className="tag tag-neutral">
+              <span className="dot" style={{ background: color }} />
+              {cat?.name || 'Sem assunto'}
+            </span>
+          )}
           {done ? (
             <span className="tag" style={{
               background: PRIORITIES[idea.priority].bg,
@@ -84,19 +87,15 @@ export function IdeaCard({
               {PRIORITIES[idea.priority].label}
             </button>
           )}
-          <span className="tag tag-neutral">{STATUSES[idea.status].label}</span>
-          {idea.pendingSync && (
-            <span className="tag pending-sync" role="status">aguardando sincronizar</span>
+          {idea.status !== 'pendente' && (
+            <span className="tag tag-neutral">{STATUSES[idea.status].label}</span>
           )}
-          {mini && (
-            <span className={`mini-calendar${rel?.overdue ? ' overdue' : ''}${rel?.today ? ' today' : ''}`}
-              aria-label={`Prazo ${fmtDate(idea.due_date)}`}>
-              <span className="mini-calendar-month">{mini.month}</span>
-              <span className="mini-calendar-day">{mini.day}</span>
-            </span>
+          {idea.pendingSync && (
+            <span className="tag pending-sync" role="status">na fila</span>
           )}
           {rel && (
-            <span className={`relative-due${rel.overdue ? ' overdue' : ''}${rel.today ? ' today' : ''}`}>
+            <span className={`relative-due${rel.overdue ? ' overdue' : ''}${rel.today ? ' today' : ''}`}
+              title={`Prazo ${fmtDate(idea.due_date)}`}>
               {rel.text}
             </span>
           )}
@@ -105,8 +104,7 @@ export function IdeaCard({
               title="Confirmar esta data"
               aria-label={`Confirmar data sugerida ${fmtDate(idea.due_date)}: ${idea.description}`}
               onClick={() => onConfirmSuggestedDate(idea)}>
-              <Icon d={ICONS.check} size={11} />
-              data sugerida · confirmar
+              ✓ Confirmar data
             </button>
           )}
           {!done && idea.due_date && idea.due_date <= todayISO() && (
@@ -114,8 +112,7 @@ export function IdeaCard({
               title="Adiar para amanhã"
               aria-label={`Adiar para amanhã: ${idea.description}`}
               onClick={() => onPostpone(idea)}>
-              <Icon d={ICONS.clock} size={11} />
-              adiar para amanhã
+              ◷ Adiar
             </button>
           )}
           {peopleLabel && (
@@ -126,7 +123,7 @@ export function IdeaCard({
           {badge && (
             <span className={`alert-badge${badge.sent ? ' sent' : ''}${due && !badge.sent ? ' due' : ''}`}
               title={badge.sent ? 'Alerta já enviado' : `Alerta em ${fmtDate(badge.alertDate)}`}>
-              <Icon d={ICONS.bell} size={11} /> {badge.text}
+              {badge.text}
             </span>
           )}
           {done && (
@@ -135,11 +132,11 @@ export function IdeaCard({
               aria-label={`Reabrir ideia: ${idea.description}`}
               onClick={() => onToggleComplete(idea)}>
               <Icon d={ICONS.reopen} size={11} />
-              reabrir
+              Reabrir
             </button>
           )}
           {done && idea.completed_at && (
-            <span className="meta-text">fim {fmtDate(idea.completed_at)}</span>
+            <span className="meta-text">fim {fmtDateShort(idea.completed_at)}</span>
           )}
         </div>
       </div>

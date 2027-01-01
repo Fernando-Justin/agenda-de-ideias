@@ -18,5 +18,5 @@
     "test:render": "esbuild tests/render-smoke.jsx --bundle --platform=node --format=cjs --jsx=automatic --outfile=/tmp/agenda-render-smoke.cjs --define:import.meta.env={} --log-level=error && node /tmp/agenda-render-smoke.cjs"
   },
   "type": "module",
-  "version": "1.1.0"
+  "version": "1.2.0"
 }

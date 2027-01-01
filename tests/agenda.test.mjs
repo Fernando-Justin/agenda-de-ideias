@@ -19,7 +19,7 @@ import {
   loadLocalTrash, loadQueue, saveCache, saveDraft,
 } from '../src/lib/storage.js';
 import { buildBackup, planImport, validateBackup } from '../src/lib/backup.js';
-import { alertBadge, miniCalendar, relativeDueLabel } from '../src/lib/dates.js';
+import { alertBadge, fmtDateShort, miniCalendar, relativeDueLabel } from '../src/lib/dates.js';
 
 const CATS = [
   { id: 'c1', name: 'Trabalho', color: '#2563eb' },
@@ -247,5 +247,8 @@ test('prazo relativo, alerta enviado real e mini-calendário', () => {
     alert: true, status: 'pendente', due_date: '2027-01-07',
     alert_days_before: 1, alert_sent_at: null,
   }, '2026-12-31');
-  assert.equal(pending.text, 'alerta 06/01');
+  assert.equal(pending.text, '🔔 06/01');
+  assert.equal(sent.text, '🔔 enviado');
+  assert.equal(fmtDateShort('2027-01-07', '2027-06-01'), '07/01');
+  assert.equal(fmtDateShort('2026-12-23', '2027-01-01'), '23/12/2026');
 });

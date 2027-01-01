@@ -154,3 +154,24 @@ confirmação com os campos, estado de gravação iOS, revisão que
 destaca a dúvida, correção por voz na revisão, visões Hoje/
 Atrasadas/Críticas, busca iOS, modo escuro, Dynamic Type e
 acessibilidade completa. Testes: `npm test`.
+
+## Atualização de 01/01/2027 — tela principal clean ao extremo
+
+Registrar primeiro: faixa superior fina sem data/contadores, linha
+de atenção só quando há atrasada/crítica/hoje, assuntos visíveis
+com contagem e "+ Novo assunto" sempre rotulado, lista em aberto
+direto abaixo e concluídas recolhidas no fim. Busca e filtros
+abrem pelos ícones da barra inferior; lixeira e backup ficam no
+menu "···". A barra inferior tem busca, filtros, "+ Nova ideia" e
+microfone que abre a captura já ouvindo, sem levantar o teclado.
+No cadastro, os campos de revisão ficam recolhidos em "Detalhes ›"
+até Revisar/gatilho abrir preenchidos. Nada dos 32 ajustes foi
+removido: rascunho, fila offline, lixeira, backup, gatilhos de
+voz, visões, busca iOS, modo escuro e Dynamic Type seguem iguais.
+
+Para atualizar: o `supabase/schema.sql` continua pendente se ainda
+não foi rodado (passo 1 da atualização de 31/12/2026, sem presumir
+que rodou); depois publique o conteúdo do ZIP na raiz do
+repositório, confira o `git status`, commit e push — a Vercel
+publica sozinha. Prove no iPhone: microfone da barra inferior
+ditando uma ideia terminando com "pronto" e pausa.

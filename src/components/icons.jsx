@@ -28,6 +28,7 @@ export const ICONS = {
   download: 'M12 3v12m0 0 4-4m-4 4-4-4M4 21h16',
   upload: 'M12 15V3m0 0 4 4m-4-4L8 7M4 21h16',
   restore: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5',
+  sliders: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4v6M9 14v6',
   alertTriangle: 'M12 3 2 21h20L12 3Zm0 7v5m0 3h.01',
 };
 

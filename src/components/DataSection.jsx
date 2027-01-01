@@ -3,19 +3,26 @@
 import { trashDaysLeft } from '../lib/rules.js';
 import { ICONS, Icon } from './icons.jsx';
 
+const plural = (n, singular, pluralForm) => (n === 1 ? singular : pluralForm);
+
 export function DataSection({
-  trash, catById, exportBackup, handleImportFile, importPlan,
+  trash, catById, schemaReady, exportBackup, handleImportFile, importPlan,
   confirmImport, setImportPlan, dataBusy, showTrash, setShowTrash,
   restoreIdea, deleteForever, online, loadData, setNotice,
 }) {
   return (
-      <section className="data-section" aria-label="Dados e lixeira">
+      <section className="data-section" aria-label="Lixeira e backup">
+        {schemaReady === false && (
+          <p className="schema-line" role="status">
+            Banco desatualizado — rode o schema.sql novo.
+          </p>
+        )}
         <div className="data-row">
           <button type="button" className="secondary data-btn" onClick={exportBackup}>
-            <Icon d={ICONS.download} size={14} /> Exportar backup
+            <Icon d={ICONS.download} size={14} /> Exportar
           </button>
           <label className="secondary data-btn import-btn">
-            <Icon d={ICONS.upload} size={14} /> Importar backup
+            <Icon d={ICONS.upload} size={14} /> Importar
             <input type="file" accept="application/json,.json" className="visually-hidden"
               aria-label="Importar backup JSON"
               onChange={(e) => { handleImportFile(e.target.files?.[0]); e.target.value = ''; }} />
@@ -23,15 +30,19 @@ export function DataSection({
           <button type="button" className="secondary data-btn"
             aria-expanded={showTrash}
             onClick={() => setShowTrash((v) => !v)}>
-            <Icon d={ICONS.trash} size={14} /> Lixeira ({trash.length})
+            <Icon d={ICONS.trash} size={14} /> Lixeira · {trash.length}
           </button>
         </div>
         {importPlan && (
           <div className="import-plan" role="alert">
             <span>
-              Importar {importPlan.newIdeas.length} ideia(s) nova(s) e{' '}
-              {importPlan.newCategories.length} assunto(s) novo(s)?
-              {' '}{importPlan.skipped} já existe(m) e será(ão) pulada(s). Nada é apagado.
+              Importar {importPlan.newIdeas.length}{' '}
+              {plural(importPlan.newIdeas.length, 'ideia nova', 'ideias novas')} e{' '}
+              {importPlan.newCategories.length}{' '}
+              {plural(importPlan.newCategories.length, 'assunto novo', 'assuntos novos')}?
+              {' '}{importPlan.skipped} já{' '}
+              {plural(importPlan.skipped, 'existe e será pulada', 'existem e serão puladas')}.
+              Nada é apagado.
             </span>
             <button type="button" className="primary import-confirm"
               disabled={dataBusy} onClick={confirmImport}>
@@ -51,7 +62,8 @@ export function DataSection({
                   <span className="trash-desc">{idea.description}</span>
                   <span className="trash-meta">
                     {catById[idea.category_id]?.name || 'Sem assunto'} ·{' '}
-                    {trashDaysLeft(idea.deleted_at)} dia(s) para restaurar
+                    {trashDaysLeft(idea.deleted_at)}{' '}
+                    {plural(trashDaysLeft(idea.deleted_at), 'dia', 'dias')} para restaurar
                   </span>
                 </span>
                 <button type="button" className="mini-btn" title="Restaurar"

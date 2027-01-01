@@ -30,7 +30,11 @@ const fields = renderToString(React.createElement(DraftFields, {
 const app = renderToString(React.createElement(App));
 const checks = {
   app: app.includes('Agenda de Ideias'),
-  cardMiniCalendar: card.includes('mini-calendar') && card.includes('jan'),
+  // Clean extremo: prazo relativo curto, sem mini-calendário,
+  // status Pendente omitido, alerta curto com sino.
+  cardRelativeDue: !card.includes('mini-calendar'),
+  cardNoPendingStatus: !card.includes('>Pendente<'),
+  cardAlertShort: card.includes('🔔 06/01'),
   cardPriorityBars: card.includes('Crítica'),
   cardPeople: card.includes('com Lucas'),
   fieldsInset: fields.includes('inset-group'),

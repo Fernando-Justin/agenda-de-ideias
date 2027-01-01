@@ -9,7 +9,7 @@ import {
   categoryColor,
 } from './lib/constants.js';
 import {
-  addDaysISO, fmtDate, lastCompletionLabel, todayISO,
+  addDaysISO, fmtDate, fmtDateShort, todayISO,
 } from './lib/dates.js';
 import {
   findProbableDuplicate, findSubject, matchesQuickView,
@@ -56,6 +56,9 @@ function looksTruncated(text) {
 
 // Pessoas citadas no cartão: chip discreto só com o primeiro nome da
 // primeira pessoa; as demais viram "+1", "+2"... Sem pessoas, nada.
+// Plural de verdade, sem "(s)"/"(ões)" na tela.
+const plural = (n, singular, pluralForm) => (n === 1 ? singular : pluralForm);
+
 const PRIORITY_SIGNAL = /cr[íi]tic|urgente|prioridade (alta|m[áa]xima|baixa)|muito importante|sem pressa|quando der|pouca import[âa]ncia/i;
 const STATUS_SIGNAL = /em andamento|j[áa] comecei|estou fazendo|\bfuturo\b|mais pra frente|depois eu vejo/i;
 const ALERT_SIGNAL = /me alerta|me lembra|alerta|lembrete|avisa(r)? (antes|na v[ée]spera)/i;
@@ -111,6 +114,21 @@ export default function App() {
   const [pastDateDraft, setPastDateDraft] = useState(null);
   // Concluídas começam recolhidas; um toque expande/recolhe.
   const [doneOpen, setDoneOpen] = useState(false);
+  // Clean extremo (01/01/2027): busca, filtros e lixeira/backup só
+  // sob demanda; a tela principal é registrar + lista em aberto.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  // Campos de revisão recolhidos em "Detalhes ›" na aba voz/texto
+  // até Revisar/gatilho abrir preenchidos para conferir.
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const searchInputRef = useRef(null);
+  const searchToggleRef = useRef(null);
+  const filtersToggleRef = useRef(null);
+  const newIdeaRef = useRef(null);
+  // Abrir pelo microfone da barra inferior: sem foco no campo,
+  // para o teclado não subir disputando a sessão de áudio.
+  const skipFormFocusRef = useRef(false);
 
   const [formOpen, setFormOpen] = useState(false);
   const [tab, setTab] = useState('texto');
@@ -174,8 +192,8 @@ export default function App() {
       setAuthLoading(false);
     });
     const { data: sub } = supabase.auth.onAuthStateChange((event, s) => {
-      // Sessão expirada: rascunho, filtros e posição ficam guardados
-      // localmente e voltam depois do re-login (nada se perde).
+      // Sessão expirada: o rascunho fica guardado localmente e
+      // volta depois do re-login (nada se perde).
       if (!s && event === 'SIGNED_OUT') setSessionExpired(true);
       if (s) setSessionExpired(false);
       setSession(s);
@@ -225,6 +243,10 @@ export default function App() {
   // de digitar/ditar, com cursor no campo ao abrir pelo toque.
   useEffect(() => {
     if (!formOpen) return undefined;
+    if (skipFormFocusRef.current || listeningRef.current) {
+      skipFormFocusRef.current = false;
+      return undefined;
+    }
     const raf = requestAnimationFrame(() => {
       const el = tab === 'texto' ? freeTextRef.current : descriptionRef.current;
       if (el) {
@@ -247,17 +269,10 @@ export default function App() {
     if (cache) { setCategories(cache.categories); setIdeas(cache.ideas); }
     if (!contextRestoredRef.current) {
       contextRestoredRef.current = true;
+      // Abertura fria limpa: busca/filtro/visão NÃO voltam
+      // escondendo itens; só a ordem persiste. Rascunho, sempre.
       const ctx = loadContext();
-      if (ctx) {
-        if (ctx.search) setSearch(ctx.search);
-        if (ctx.statusFilter) setStatusFilter(ctx.statusFilter);
-        if (ctx.groupBy) setGroupBy(ctx.groupBy);
-        if (ctx.categoryFilter) setCategoryFilter(ctx.categoryFilter);
-        if (ctx.quickView) setQuickView(ctx.quickView);
-        if (ctx.scrollY) {
-          requestAnimationFrame(() => window.scrollTo(0, ctx.scrollY));
-        }
-      }
+      if (ctx?.groupBy) setGroupBy(ctx.groupBy);
       const saved = loadDraft();
       if (saved) {
         setFreeText(saved.freeText || '');
@@ -265,6 +280,7 @@ export default function App() {
         setTab(saved.tab || 'texto');
         setEditingId(saved.editingId || null);
         setFieldsEdited(Boolean(saved.fieldsEdited));
+        setDetailsOpen(Boolean(saved.fieldsEdited));
         setFormOpen(true);
         setNotice('Rascunho recuperado — confira e salve.');
       }
@@ -298,14 +314,9 @@ export default function App() {
   // Contexto da tela guardado para sessão expirada e reabertura.
   useEffect(() => {
     if (!session) return undefined;
-    const save = () => saveContext({
-      search, statusFilter, groupBy, categoryFilter, quickView,
-      scrollY: window.scrollY,
-    });
-    save();
-    window.addEventListener('scroll', save, { passive: true });
-    return () => window.removeEventListener('scroll', save);
-  }, [session, search, statusFilter, groupBy, categoryFilter, quickView]);
+    saveContext({ groupBy });
+    return undefined;
+  }, [session, groupBy]);
 
   // Rascunho preservado: ditado e formulário sobrevivem a fechar,
   // sessão expirada e falta de rede. Salvar ou fechar limpa.
@@ -467,15 +478,21 @@ export default function App() {
     });
   }, [liveIdeas, search, statusFilter, categoryFilter, quickView, catById]);
 
-  // Na visão "Todas", as concluídas saem das seções agrupadas e vão
-  // para a seção recolhida no fim da listagem.
-  const completedVisible = useMemo(
-    () => (statusFilter === 'todas'
-      ? visibleIdeas.filter((i) => i.status === 'concluida')
-        .sort((a, b) => (b.completed_at || '').localeCompare(a.completed_at || ''))
-      : []),
-    [visibleIdeas, statusFilter],
-  );
+  // Concluídas recolhidas no fim ("Concluídas · N"), também no
+  // filtro padrão Em aberto; respeitam busca e assunto, somem em
+  // visão rápida (que é só de itens em aberto) e no filtro
+  // Concluídas, onde já são a própria lista.
+  const completedVisible = useMemo(() => {
+    if (statusFilter === 'concluidas' || quickView) return [];
+    const q = normalizeText(search);
+    return liveIdeas
+      .filter((i) => i.status === 'concluida')
+      .filter((i) => !categoryFilter || i.category_id === categoryFilter)
+      .filter((i) => !q || normalizeText(
+        `${i.description} ${i.objective || ''} ${catById[i.category_id]?.name || ''} ${(i.people || []).join(' ')}`,
+      ).includes(q))
+      .sort((a, b) => (b.completed_at || '').localeCompare(a.completed_at || ''));
+  }, [liveIdeas, statusFilter, quickView, categoryFilter, search, catById]);
 
   const sections = useMemo(() => {
     const source = statusFilter === 'todas'
@@ -597,6 +614,8 @@ export default function App() {
   // "Tentar de novo" são os do handleSave.
   async function handleReview(textOverride, opts = {}) {
     if (savingRef.current) return;
+    // Revisar/gatilho abre os Detalhes preenchidos para conferir.
+    setDetailsOpen(true);
     // Revisar com o microfone aberto: encerra a gravação antes e usa o
     // texto já reconhecido (o estado pode estar um passo atrás).
     let override = typeof textOverride === 'string' ? textOverride : null;
@@ -666,7 +685,7 @@ export default function App() {
     if (opts.reviewOnly) {
       setFieldsEdited(true);
       setReviewMode(true);
-      setNotice('Confira e salve. Para corrigir falando, dite "prioridade crítica" ou "muda a data para sexta".');
+      setNotice('Confira e salve. Corrigir falando: "prioridade crítica", "muda a data para sexta".');
       return;
     }
     setFieldsEdited(false);
@@ -816,8 +835,12 @@ export default function App() {
     return () => clearInterval(id);
   }, [listening]);
 
-  function startListening() {
+  // baseText: texto já no campo ao iniciar. A barra inferior passa
+  // '' porque abre o cadastro e já ouve no mesmo toque (síncrono,
+  // para o iOS aceitar o reconhecimento a partir do gesto).
+  function startListening(baseText) {
     if (savingRef.current || listeningRef.current) return;
+    const base = baseText !== undefined ? baseText : freeText;
     const SpeechRecognition = window.SpeechRecognition
       || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
@@ -825,10 +848,10 @@ export default function App() {
         + 'Toque no campo e dite pelo microfone do teclado.');
       return;
     }
-    micBaseTextRef.current = freeText.trim();
+    micBaseTextRef.current = base.trim();
     micFinalTextRef.current = '';
     micInterimRef.current = '';
-    micLastTextRef.current = freeText;
+    micLastTextRef.current = base;
     micStopReasonRef.current = null;
     micHeardRef.current = false;
     micRestartRef.current = 0;
@@ -1022,11 +1045,24 @@ export default function App() {
     setDraft(emptyDraft());
     setFieldsEdited(false);
     setShowNewSubject(false);
+    setDetailsOpen(false);
+    setReviewMode(false);
+    setDoubts([]);
     setError('');
     setNotice('');
     setPastDateDraft(null);
     clearSaveFailure();
     setFormOpen(true);
+  }
+
+  // Microfone da barra inferior: 1 toque abre a captura já ouvindo,
+  // sem levantar o teclado. Se o reconhecimento não existir/falhar
+  // ao iniciar, startListening avisa junto ao mic e o fallback do
+  // teclado fica — nunca morte silenciosa.
+  function openNewVoice() {
+    openNew();
+    skipFormFocusRef.current = true;
+    startListening('');
   }
 
   // Entrada direta para cadastrar assunto a partir da consulta:
@@ -1123,9 +1159,12 @@ export default function App() {
     setDraft(emptyDraft());
     setFieldsEdited(false);
     setShowNewSubject(false);
+    setDetailsOpen(false);
     setPastDateDraft(null);
     clearSaveFailure();
     setError('');
+    // Foco de volta ao "+ Nova ideia" ao fechar o formulário.
+    requestAnimationFrame(() => newIdeaRef.current?.focus());
   }
 
   async function ensureCategory(name) {
@@ -1191,6 +1230,7 @@ export default function App() {
         setDraft({ ...result, people: result.people.join(', ') });
         setShowNewSubject(!subjectIsKnown(result.categoryName));
         setFieldsEdited(true);
+        setDetailsOpen(true);
         setError('');
         setNotice('O texto parece terminar incompleto — confira e salve.');
         return;
@@ -1224,15 +1264,15 @@ export default function App() {
       status: attemptEditingId ? current.status : current.status,
       queued,
     });
-    setNotice(queued
-      ? 'Sem rede: ideia guardada na fila e sincroniza quando voltar.'
-      : attemptEditingId ? 'Ideia atualizada.' : 'Ideia salva.');
+    // Sem confirmação duplicada: só a faixa "Salvo: …" + Ver.
+    setNotice('');
     setDraft(emptyDraft());
     setFreeText('');
     setEditingId(null);
     editingBaseRef.current = null;
     setFieldsEdited(false);
     setShowNewSubject(false);
+    setDetailsOpen(false);
     setFormOpen(false);
   }
 
@@ -1242,7 +1282,8 @@ export default function App() {
     const attemptEditingId = 'editingId' in opts ? opts.editingId : editingId;
     const attemptTab = opts.tab || tab;
     if (!current.categoryName.trim() || !current.description.trim()) {
-      setError('Informe o assunto e o descritivo da ideia.');
+      setDetailsOpen(true);
+      setError('Falta assunto ou descritivo. Confira nos Detalhes e salve.');
       return;
     }
     const effectiveStatus = attemptEditingId ? current.status
@@ -1250,6 +1291,7 @@ export default function App() {
     if (!opts.skipPastDateCheck && current.dueDate
       && current.dueDate < todayISO() && effectiveStatus !== 'concluida') {
       setDraft(current);
+      setDetailsOpen(true);
       setPastDateDraft(current);
       clearSaveFailure();
       setError('');
@@ -1569,6 +1611,7 @@ export default function App() {
     setDoubts([]);
     setReviewMode(false);
     setTab('formulario');
+    setDetailsOpen(true);
     setFreeText('');
     setFieldsEdited(false);
     setShowNewSubject(!catById[idea.category_id]);
@@ -1688,7 +1731,7 @@ export default function App() {
         created += 1;
       }
       setImportPlan(null);
-      setNotice(`Importação concluída: ${created} ideia(s) nova(s), ${importPlan.skipped} já existia(m). Nada foi apagado.`);
+      setNotice(`Importadas ${created} ${plural(created, 'ideia nova', 'ideias novas')}; ${importPlan.skipped} já ${plural(importPlan.skipped, 'existia', 'existiam')}. Nada foi apagado.`);
       await loadData();
     } catch {
       setError('A importação parou no meio. O que entrou ficou; importar de novo não duplica.');
@@ -1696,10 +1739,6 @@ export default function App() {
       setDataBusy(false);
     }
   }
-
-  const headerDate = new Date().toLocaleDateString('pt-BR', {
-    weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
-  });
 
   if (!supabaseConfigured) {
     return (
@@ -1721,13 +1760,12 @@ export default function App() {
       <main className="center-page">
         <form className="card login" onSubmit={handleLogin}>
           <div className="login-head">
-            <span>{headerDate}</span>
             <span className="by-justin">By Justin</span>
           </div>
           <h1>Agenda de Ideias</h1>
           {sessionExpired && (
             <p className="notice" role="status">
-              Sua sessão expirou. Entre de novo: rascunho, filtros e posição ficaram guardados.
+              Sua sessão expirou. Entre de novo: o rascunho ficou guardado.
             </p>
           )}
           <label>E-mail
@@ -1790,6 +1828,7 @@ export default function App() {
 
   const renderIdea = (idea) => (
     <IdeaCard key={idea.id} idea={idea} categories={categories}
+      hideSubject={groupBy === 'assunto' || Boolean(categoryFilter)}
       catById={catById} priorityUpdating={priorityUpdating}
       highlighted={highlightId === idea.id}
       onToggleComplete={toggleComplete} onEdit={startEdit}
@@ -1798,73 +1837,100 @@ export default function App() {
       onPostpone={postponeIdea} />
   );
 
+  const attention = [
+    ['atrasadas', counters.atrasadas,
+      `${counters.atrasadas} ${plural(counters.atrasadas, 'atrasada', 'atrasadas')}`],
+    ['criticas', counters.criticas,
+      `${counters.criticas} ${plural(counters.criticas, 'crítica', 'críticas')}`],
+    ['hoje', counters.hoje, `${counters.hoje} hoje`],
+  ].filter(([, count]) => count > 0);
+  const filterActive = Boolean(quickView) || statusFilter !== 'aberto'
+    || Boolean(categoryFilter);
+  const clearFilters = () => {
+    setQuickView(null);
+    setStatusFilter('aberto');
+    setCategoryFilter(null);
+  };
+
   return (
     <div className="page">
-      <header className="hero">
-        <div className="hero-top">
-          <span className="hero-date">{headerDate}</span>
+      {!formOpen && (
+        <header className="hero hero-slim">
+          <h1>Agenda de Ideias</h1>
           <span className="hero-top-right">
             <span className="by-justin">By Justin</span>
             <button type="button" className="logout" title="Sair" aria-label="Sair"
               onClick={() => supabase.auth.signOut()}>Sair</button>
-          </span>
-        </div>
-        <h1>Agenda de Ideias</h1>
-        <div className="counters">
-          <span><strong>{counters.open}</strong> em aberto</span>
-          {counters.next7 > 0 && (
-            <span><strong>{counters.next7}</strong> em 7 dias</span>
-          )}
-          <span className="counter-muted">
-            <strong>{counters.done}</strong> concluídas
-          </span>
-        </div>
-        <div className="quick-views" role="group" aria-label="Visões rápidas">
-          {[['hoje', 'Hoje', counters.hoje],
-            ['atrasadas', 'Atrasadas', counters.atrasadas],
-            ['criticas', 'Críticas', counters.criticas]].map(([view, label, count]) => (
-            <button key={view} type="button"
-              className={quickView === view ? 'quick-view active' : 'quick-view'}
-              aria-pressed={quickView === view}
-              aria-label={quickView === view
-                ? `Limpar visão ${label.toLowerCase()}`
-                : `Ver ${count} ideia(s): ${label.toLowerCase()}`}
-              onClick={() => setQuickView(quickView === view ? null : view)}>
-              {label} <strong>{count}</strong>
+            <button type="button" className="more-btn"
+              title="Lixeira e backup"
+              aria-label={`Lixeira e backup${trash.length ? `, ${trash.length} na lixeira` : ''}${schemaReady === false ? ', banco desatualizado' : ''}`}
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((v) => !v)}>
+              <span aria-hidden="true">···</span>
+              {schemaReady === false && <span className="more-dot" aria-hidden="true" />}
             </button>
-          ))}
-        </div>
-      </header>
+          </span>
+        </header>
+      )}
+
+      {!formOpen && moreOpen && (
+        <DataSection trash={trash} catById={catById}
+          schemaReady={schemaReady}
+          exportBackup={exportBackup} handleImportFile={handleImportFile}
+          importPlan={importPlan} confirmImport={confirmImport}
+          setImportPlan={setImportPlan} dataBusy={dataBusy}
+          showTrash={showTrash} setShowTrash={setShowTrash}
+          restoreIdea={restoreIdea} deleteForever={deleteForever}
+          online={online} loadData={loadData} setNotice={setNotice} />
+      )}
+
+      {!formOpen && (
+        attention.length > 0 ? (
+          <p className="attention-line" role="group" aria-label="Precisa de atenção">
+            {attention.map(([view, count, label], i) => (
+              <span key={view}>
+                {i > 0 && <span aria-hidden="true"> · </span>}
+                <button type="button"
+                  className={quickView === view ? 'attention-btn active' : 'attention-btn'}
+                  aria-pressed={quickView === view}
+                  aria-label={quickView === view
+                    ? `Limpar filtro: ${label}`
+                    : `Filtrar: ${label}`}
+                  onClick={() => setQuickView(quickView === view ? null : view)}>
+                  {label}
+                </button>
+              </span>
+            ))}
+          </p>
+        ) : (
+          <p className="attention-line muted">
+            {counters.open === 0 ? 'Nenhuma em aberto'
+              : `${counters.open} em aberto`}
+          </p>
+        )
+      )}
 
       {!online && (
         <div className="offline-banner" role="status">
-          Sem rede. Você pode registrar e mexer: fica na fila e sincroniza quando voltar.
+          Sem rede — fica na fila e sincroniza quando voltar.
         </div>
       )}
       {queue.length > 0 && (
         <div className="queue-banner" role="status">
-          <span>{queue.length} alteração(ões) aguardando sincronizar.</span>
+          <span>
+            {queue.length} {plural(queue.length, 'alteração aguardando', 'alterações aguardando')} sincronizar.
+          </span>
           <button type="button" className="secondary" disabled={!online}
             onClick={() => syncQueueRef.current()}>
-            Sincronizar agora
+            Sincronizar
           </button>
-        </div>
-      )}
-      {schemaReady === false && (
-        <div className="schema-banner" role="status">
-          Atualização do banco pendente: rode o supabase/schema.sql novo no painel
-          para ativar lixeira no banco, alerta enviado real e assunto único.
-          Enquanto isso, a lixeira fica guardada neste aparelho.
         </div>
       )}
       {savedSummary && !formOpen && (
         <div className="saved-summary" role="status">
           <span>
-            <strong>{savedSummary.queued ? 'Guardado na fila' : 'Salvo'}:</strong>{' '}
-            {savedSummary.categoryName} · {savedSummary.description}
-            {savedSummary.dueDate ? ` · ${fmtDate(savedSummary.dueDate)}` : ''}
-            {' · '}{PRIORITIES[savedSummary.priority].label}
-            {' · '}{STATUSES[savedSummary.status].label}
+            <strong>{savedSummary.queued ? 'Na fila' : 'Salvo'}:</strong>{' '}
+            {savedSummary.description}
           </span>
           <button type="button" className="secondary"
             onClick={() => {
@@ -1877,7 +1943,7 @@ export default function App() {
                 .getElementById(`idea-${savedSummary.id}`)
                 ?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
             }}>
-            Ver item
+            Ver
           </button>
           <button type="button" className="mini-btn" title="Fechar"
             aria-label="Fechar confirmação"
@@ -1888,7 +1954,8 @@ export default function App() {
       )}
 
       {formOpen && (
-        <section className="panel">
+        <section className="panel" aria-label={editingId ? 'Editar ideia' : 'Nova ideia'}>
+        <h1 className="sr-only">Agenda de Ideias</h1>
         {/* Durante a gravação o formulário inteiro trava (abas, fechar,
             campos e botões), para o toque duplicado não duplicar a ideia
             nem uma edição no meio do caminho ser apagada na confirmação. */}
@@ -1916,12 +1983,11 @@ export default function App() {
           <div className="action-row top">
             <button className="secondary review-btn" onClick={() => handleReview()}
               disabled={saving}>
-              {saving ? 'Salvando…' : 'Revisar'}
+              {saving ? 'Salvando…' : 'Revisar e gravar'}
             </button>
             <button className="primary save" onClick={handleSaveTop} disabled={saving}>
               {saving ? 'Salvando…'
-                : saveFailed ? 'Tentar de novo'
-                  : editingId ? 'Salvar alterações' : 'Salvar ideia'}
+                : saveFailed ? 'Tentar de novo' : 'Salvar'}
             </button>
           </div>
           {error && <p className="error" role="alert">{error}</p>}
@@ -2005,7 +2071,8 @@ export default function App() {
                 </span>
                 <textarea ref={freeTextRef} className="free-text" rows={6} value={freeText} readOnly={listening}
                   aria-label="Dite ou escreva a ideia, começando pelo assunto"
-                  placeholder="Assunto · dite ou escreva a ideia"
+                  placeholder={draft.categoryName.trim()
+                    ? 'Dite ou escreva a ideia' : 'Comece pelo assunto…'}
                   onChange={(e) => {
                     setFreeText(e.target.value);
                     micLastTextRef.current = e.target.value;
@@ -2037,7 +2104,7 @@ export default function App() {
                     </span>
                     {micPhase === 'quase'
                       ? 'Quase lá…'
-                      : 'Gravando… dite a ideia e diga "pronto" para revisar.'}
+                      : 'Gravando… diga "pronto"'}
                   </>
                 ) : micNotice}
               </p>
@@ -2049,11 +2116,20 @@ export default function App() {
               )}
             </>
           )}
-          <DraftFields includeSubject={tab !== 'texto'}
-            subjectField={subjectField} draft={draft}
-            updateDraft={updateDraft} doubts={doubts}
-            descriptionRef={descriptionRef}
-            statusLocked={statusLocked} shownStatus={shownStatus} />
+          {tab === 'texto' && (
+            <button type="button" className="details-toggle"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((v) => !v)}>
+              Detalhes <span aria-hidden="true">{detailsOpen ? '⌄' : '›'}</span>
+            </button>
+          )}
+          {(tab !== 'texto' || detailsOpen) && (
+            <DraftFields includeSubject={tab !== 'texto'}
+              subjectField={subjectField} draft={draft}
+              updateDraft={updateDraft} doubts={doubts}
+              descriptionRef={descriptionRef}
+              statusLocked={statusLocked} shownStatus={shownStatus} />
+          )}
         </fieldset>
         </section>
       )}
@@ -2071,105 +2147,166 @@ export default function App() {
 
       {!formOpen && (
       <>
-      <section className="toolbar">
-        <div className="search-row">
-          <div className="search-pill">
-            <Icon d={ICONS.search} size={16} />
-            <input className="search" type="search" placeholder="Buscar"
-              aria-label="Buscar ideia, assunto ou pessoa"
-              value={search} onChange={(e) => setSearch(e.target.value)} />
-            {search && (
-              <button type="button" className="search-clear"
-                title="Limpar busca" aria-label="Limpar busca"
-                onClick={() => setSearch('')}>
-                <Icon d={ICONS.x} size={14} />
-              </button>
-            )}
-          </div>
-          {search.trim() && (
-            <span className="search-count" role="status">
-              {visibleIdeas.length} resultado(s)
-            </span>
-          )}
-        </div>
-        <div className="controls-row">
-          <div className="control-group">
-            <span className="control-label">Status</span>
-            <div className="btn-row segmented">
-              {[['aberto', 'Em aberto', ICONS.clock],
-                ['concluidas', 'Concluídas', ICONS.check],
-                ['todas', 'Todas', ICONS.list]]
-                .map(([value, label, icon]) => (
-                  <button key={value} type="button" title={label}
-                    aria-label={`Status: ${label}`}
-                    aria-pressed={statusFilter === value}
-                    className={statusFilter === value ? 'icon-btn status-filter-btn active' : 'icon-btn status-filter-btn'}
-                    onClick={() => setStatusFilter(value)}>
-                    <Icon d={icon} />
+      {(searchOpen || filtersOpen) && (
+        <section className="toolbar toolbar-clean">
+          {searchOpen && (
+            <div className="search-row">
+              <div className="search-pill">
+                <Icon d={ICONS.search} size={16} />
+                <input ref={searchInputRef} className="search" type="search"
+                  placeholder="Buscar"
+                  aria-label="Buscar ideia, assunto ou pessoa"
+                  value={search} onChange={(e) => setSearch(e.target.value)} />
+                {search && (
+                  <button type="button" className="search-clear"
+                    title="Limpar busca" aria-label="Limpar busca"
+                    onClick={() => setSearch('')}>
+                    <Icon d={ICONS.x} size={14} />
                   </button>
-                ))}
-            </div>
-          </div>
-          <div className="control-group right">
-            <label className="control-label" htmlFor="ordem-lista">Ordem</label>
-            <select id="ordem-lista" className="order-select" value={groupBy}
-              aria-label="Ordenar e agrupar a lista"
-              onChange={(e) => setGroupBy(e.target.value)}>
-              <option value="prioridade">Ordem: Prioridade</option>
-              <option value="assunto">Ordem: Assunto</option>
-              <option value="data">Ordem: Data</option>
-              <option value="status">Ordem: Status</option>
-            </select>
-          </div>
-        </div>
-        <div className="subjects-row">
-          <span className="control-label">Assunto</span>
-          <button aria-pressed={categoryFilter === null}
-            className={categoryFilter === null ? 'chip-btn subject-chip active' : 'chip-btn subject-chip'}
-            onClick={() => setCategoryFilter(null)}>Todos</button>
-          {loading && categories.length === 0 && (
-            <span className="subjects-empty">Carregando assuntos…</span>
-          )}
-          {!loading && !loadFailed && categories.length === 0 && (
-            <span className="subjects-empty">Nenhum assunto ainda</span>
-          )}
-          {categories.map((c) => {
-            const openCount = liveIdeas.filter(
-              (i) => i.category_id === c.id && i.status !== 'concluida',
-            ).length;
-            const selected = categoryFilter === c.id;
-            return (
-              <button key={c.id} aria-pressed={selected}
-                aria-label={`Filtrar assunto ${c.name}, ${openCount} em aberto`}
-                className={`chip-btn subject-chip${selected ? ' active' : ''}${openCount === 0 ? ' zero' : ''}`}
-                onClick={() => setCategoryFilter(selected ? null : c.id)}>
-                <span className="dot" style={{ background: categoryColor(c, categories) }} />
-                {c.name} ({openCount})
+                )}
+              </div>
+              <button type="button" className="link search-cancel"
+                onClick={() => {
+                  setSearch('');
+                  setSearchOpen(false);
+                  requestAnimationFrame(() => searchToggleRef.current?.focus());
+                }}>
+                Cancelar
               </button>
-            );
-          })}
-          <button type="button" aria-label="Novo assunto"
-            className="chip-btn subject-chip new-subject-btn"
-            onClick={openNewSubject}>
-            <Icon d={ICONS.plus} size={15} /> Novo assunto
-          </button>
-        </div>
-      </section>
+            </div>
+          )}
+          {search.trim() && (
+            <p className="search-count" role="status" aria-live="polite">
+              {visibleIdeas.length} {plural(visibleIdeas.length, 'resultado', 'resultados')}
+            </p>
+          )}
+          {filtersOpen && (
+            <div className="filters-panel">
+              {attention.length > 0 && (
+                <div className="btn-row" role="group" aria-label="Visões rápidas">
+                  {[['hoje', 'Hoje', counters.hoje],
+                    ['atrasadas', 'Atrasadas', counters.atrasadas],
+                    ['criticas', 'Críticas', counters.criticas]]
+                    .filter(([, , count]) => count > 0)
+                    .map(([view, label, count]) => (
+                      <button key={view} type="button"
+                        className={quickView === view ? 'chip-btn active' : 'chip-btn'}
+                        aria-pressed={quickView === view}
+                        aria-label={quickView === view
+                          ? `Limpar visão ${label.toLowerCase()}`
+                          : `Ver ${count} ${plural(count, 'ideia', 'ideias')}: ${label.toLowerCase()}`}
+                        onClick={() => setQuickView(quickView === view ? null : view)}>
+                        {label} <span className="chip-count">{count}</span>
+                      </button>
+                    ))}
+                </div>
+              )}
+              <div className="controls-row">
+                <div className="btn-row segmented segmented-text" role="group"
+                  aria-label="Status">
+                  {[['aberto', 'Em aberto'],
+                    ['concluidas', 'Concluídas'],
+                    ['todas', 'Todas']].map(([value, label]) => (
+                    <button key={value} type="button"
+                      aria-pressed={statusFilter === value}
+                      className={statusFilter === value ? 'segment-btn active' : 'segment-btn'}
+                      onClick={() => setStatusFilter(value)}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <label className="order-label" htmlFor="ordem-lista">Ordem
+                  <select id="ordem-lista" className="order-select" value={groupBy}
+                    aria-label="Ordenar e agrupar a lista"
+                    onChange={(e) => setGroupBy(e.target.value)}>
+                    <option value="prioridade">Prioridade</option>
+                    <option value="assunto">Assunto</option>
+                    <option value="data">Data</option>
+                    <option value="status">Status</option>
+                  </select>
+                </label>
+              </div>
+              {filterActive && (
+                <button type="button" className="link clear-filters"
+                  onClick={clearFilters}>
+                  Limpar filtros
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {((search.trim() && !searchOpen)
+        || (filterActive && !filtersOpen)) && (
+        <p className="active-filters" aria-label="Busca e filtros ativos">
+          {search.trim() && !searchOpen && (
+            <button type="button" className="chip-btn active-chip"
+              aria-label={`Limpar busca: ${search.trim()}`}
+              onClick={() => setSearch('')}>
+              “{search.trim()}” <Icon d={ICONS.x} size={13} />
+            </button>
+          )}
+          {quickView && !filtersOpen && (
+            <button type="button" className="chip-btn active-chip"
+              aria-label="Limpar visão rápida"
+              onClick={() => setQuickView(null)}>
+              {{ hoje: 'Hoje', atrasadas: 'Atrasadas', criticas: 'Críticas' }[quickView]}
+              {' '}<Icon d={ICONS.x} size={13} />
+            </button>
+          )}
+          {statusFilter !== 'aberto' && !filtersOpen && (
+            <button type="button" className="chip-btn active-chip"
+              aria-label="Voltar para em aberto"
+              onClick={() => setStatusFilter('aberto')}>
+              {statusFilter === 'concluidas' ? 'Concluídas' : 'Todas'}
+              {' '}<Icon d={ICONS.x} size={13} />
+            </button>
+          )}
+        </p>
+      )}
+
+      <div className="subjects-row" role="group" aria-label="Filtrar por assunto">
+        <button aria-pressed={categoryFilter === null}
+          className={categoryFilter === null ? 'chip-btn subject-chip active' : 'chip-btn subject-chip'}
+          onClick={() => setCategoryFilter(null)}>Todos</button>
+        {loading && categories.length === 0 && (
+          <span className="subjects-empty">Carregando assuntos…</span>
+        )}
+        {!loading && !loadFailed && categories.length === 0 && (
+          <span className="subjects-empty">Nenhum assunto ainda</span>
+        )}
+        {categories.map((c) => {
+          const openCount = liveIdeas.filter(
+            (i) => i.category_id === c.id && i.status !== 'concluida',
+          ).length;
+          const selected = categoryFilter === c.id;
+          return (
+            <button key={c.id} aria-pressed={selected}
+              aria-label={`Filtrar assunto ${c.name}, ${openCount} em aberto`}
+              className={`chip-btn subject-chip${selected ? ' active' : ''}${openCount === 0 ? ' zero' : ''}`}
+              onClick={() => setCategoryFilter(selected ? null : c.id)}>
+              <span className="dot" style={{ background: categoryColor(c, categories) }} />
+              {c.name} <span className="chip-count">{openCount}</span>
+            </button>
+          );
+        })}
+        <button type="button" aria-label="Novo assunto"
+          className="chip-btn subject-chip new-subject-btn"
+          onClick={openNewSubject}>
+          <Icon d={ICONS.plus} size={15} /> Novo assunto
+        </button>
+      </div>
 
       <section className="subjects-section" aria-label="Assuntos">
         <button type="button" className="subjects-toggle"
           aria-expanded={showSubjects}
           aria-label={showSubjects
             ? 'Recolher assuntos'
-            : 'Assuntos: consultar e cadastrar'}
+            : `Assuntos, ${categories.length}: consultar, cadastrar, renomear e apagar`}
           onClick={() => setShowSubjects((v) => !v)}>
           <span className="subjects-toggle-label">
-            Assuntos
-            <span className="subjects-toggle-hint">
-              {categories.length}{' '}
-              {categories.length === 1 ? 'assunto' : 'assuntos'} · consultar
-              e cadastrar
-            </span>
+            Assuntos · {categories.length}
           </span>
           <span className={showSubjects
             ? 'done-chevron open' : 'done-chevron'}>
@@ -2280,43 +2417,28 @@ export default function App() {
         )}
       </section>
 
-      <DataSection trash={trash} catById={catById}
-        exportBackup={exportBackup} handleImportFile={handleImportFile}
-        importPlan={importPlan} confirmImport={confirmImport}
-        setImportPlan={setImportPlan} dataBusy={dataBusy}
-        showTrash={showTrash} setShowTrash={setShowTrash}
-        restoreIdea={restoreIdea} deleteForever={deleteForever}
-        online={online} loadData={loadData} setNotice={setNotice} />
-
-      <h2 className="list-title">
-        Ideias <span className="list-count">({visibleIdeas.length})</span>
-      </h2>
-      {loading && liveIdeas.length === 0 ? <p>Carregando ideias...</p>
+      <h2 className="sr-only">Ideias ({visibleIdeas.length})</h2>
+      {loading && liveIdeas.length === 0 ? <p>Carregando ideias…</p>
         : sections.length === 0 && completedVisible.length === 0 ? (
           <div className="empty-state" role="status">
             <p>
               {search.trim()
                 ? `Nada encontrado para “${search.trim()}”.`
                 : quickView
-                  ? 'Nenhuma ideia nesta visão rápida.'
+                  ? 'Nenhuma ideia nesta visão.'
                   : categoryFilter
-                    ? 'Nenhuma ideia neste assunto com os filtros atuais.'
+                    ? 'Nenhuma ideia neste assunto.'
                     : statusFilter === 'concluidas'
-                      ? 'Nenhuma ideia concluída ainda.'
+                      ? 'Nenhuma concluída ainda.'
                       : liveIdeas.length === 0
-                        ? 'Nenhuma ideia ainda. Toque em Nova ideia e dite a primeira.'
+                        ? 'Nenhuma ideia ainda. Toque no microfone e dite a primeira.'
                         : 'Nenhuma ideia com os filtros atuais.'}
             </p>
             {(search.trim() || quickView || categoryFilter
               || statusFilter !== 'aberto') && (
               <button type="button" className="secondary"
-                onClick={() => {
-                  setSearch('');
-                  setQuickView(null);
-                  setCategoryFilter(null);
-                  setStatusFilter('aberto');
-                }}>
-                Limpar busca e filtros
+                onClick={() => { setSearch(''); clearFilters(); }}>
+                Limpar filtros
               </button>
             )}
           </div>
@@ -2341,8 +2463,7 @@ export default function App() {
           <button type="button" className="done-toggle"
             aria-expanded={doneOpen || Boolean(search.trim())}
             onClick={() => setDoneOpen((v) => !v)}>
-            <span>Concluídas ({completedVisible.length}){completedVisible[0]?.completed_at
-              ? ` · ${lastCompletionLabel(completedVisible[0].completed_at)}` : ''}</span>
+            <span>Concluídas · {completedVisible.length}</span>
             <span className={(doneOpen || search.trim()) ? 'done-chevron open' : 'done-chevron'}>
               <Icon d={ICONS.chevronDown} size={15} />
             </span>
@@ -2354,10 +2475,40 @@ export default function App() {
       )}
 
       {!formOpen && (
-        <nav className="bottom-bar" aria-label="Ação principal">
+        <nav className="bottom-bar" aria-label="Ações">
           <div className="bottom-bar-inner">
-            <button type="button" className="new-idea-btn" onClick={openNew}>
-              <Icon d={ICONS.plus} size={18} /> Nova ideia
+            <button type="button" ref={searchToggleRef}
+              className="bar-icon-btn" title="Buscar"
+              aria-label={searchOpen ? 'Fechar busca' : 'Buscar'}
+              aria-expanded={searchOpen}
+              onClick={() => {
+                const next = !searchOpen;
+                setSearchOpen(next);
+                if (next) {
+                  requestAnimationFrame(() => searchInputRef.current?.focus());
+                }
+              }}>
+              <Icon d={ICONS.search} size={20} />
+              {search.trim() && <span className="bar-dot" aria-hidden="true" />}
+            </button>
+            <button type="button" ref={filtersToggleRef}
+              className="bar-icon-btn" title="Filtros"
+              aria-label={filtersOpen ? 'Fechar filtros' : 'Filtros'}
+              aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen((v) => !v)}>
+              <Icon d={ICONS.sliders} size={20} />
+              {filterActive && <span className="bar-dot" aria-hidden="true" />}
+            </button>
+            <span className="bottom-bar-spacer" />
+            <button type="button" ref={newIdeaRef}
+              className="new-idea-btn" onClick={openNew}>
+              <Icon d={ICONS.plus} size={17} /> Nova ideia
+            </button>
+            <button type="button" className="bar-mic-btn"
+              title="Nova ideia por voz"
+              aria-label="Nova ideia por voz: abrir já ouvindo"
+              onClick={openNewVoice}>
+              <Icon d={ICONS.mic} size={20} />
             </button>
           </div>
         </nav>

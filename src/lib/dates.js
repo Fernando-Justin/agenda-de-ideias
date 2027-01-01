@@ -7,6 +7,13 @@ export function fmtDate(iso) {
   return `${d}/${m}/${y}`;
 }
 
+// Data curta: sem ano quando é o ano atual ("fim 23/12").
+export function fmtDateShort(iso, today = todayISO()) {
+  if (!iso) return '';
+  const full = fmtDate(iso);
+  return iso.slice(0, 4) === today.slice(0, 4) ? full.slice(0, 5) : full;
+}
+
 export function todayISO(from = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${from.getFullYear()}-${pad(from.getMonth() + 1)}-${pad(from.getDate())}`;
@@ -39,8 +46,8 @@ export function alertBadge(idea, today = todayISO()) {
   const sent = idea.alert_sent_at
     ? true
     : alertDate < today;
-  if (sent) return { text: 'alerta enviado', sent: true, alertDate };
-  return { text: `alerta ${fmtDate(alertDate).slice(0, 5)}`, sent: false, alertDate };
+  if (sent) return { text: '🔔 enviado', sent: true, alertDate };
+  return { text: `🔔 ${fmtDate(alertDate).slice(0, 5)}`, sent: false, alertDate };
 }
 
 export function alertIsDue(idea, today = todayISO()) {
